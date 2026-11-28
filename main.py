@@ -12,7 +12,7 @@ from pydantic import BaseModel, Field
 # CONFIGURAÇÃO
 # ============================================================
 
-APP_VERSION = "2.8.1"
+APP_VERSION = "2.8.2"
 STUDIO_LITE_PLACE_ID = 10959918411
 
 # GEMINI
@@ -87,16 +87,16 @@ Sempre escreva de 1 a 3 frases curtas explicando o que o código faz ANTES do pr
 
 Cada script deve usar exatamente este formato:
 
-<codigo destino="StarterPlayerScripts" tipo="LocalScript" nome="ExemploScript" acao="injetar">
+<codigo destino="PlayerGui" tipo="LocalScript" nome="ExemploScript" acao="injetar">
 -- Código Luau
 </codigo>
 
 REGRA OBRIGATÓRIA POR PLACEID:
 - SE PlaceId == 3951147015 (Studio Lite):
   * Pode usar tipo: Script, LocalScript ou ModuleScript.
-  * Pode usar destino: ServerScriptService, ServerStorage, Workspace, ReplicatedStorage, StarterGui, StarterPlayerScripts ou StarterCharacterScripts.
-  * ServerScriptService e ServerStorage são pastas manipuláveis no Explorer real: você PODE criar, substituir ou alterar conteúdos dentro delas.
-  * Você NÃO PODE alterar, renomear, sobrescrever ou apagar objetos/serviços originais do jogo fora de ServerScriptService e ServerStorage.
+  * Pode usar destino: PlayerGui, StarterGui, ReplicatedStorage, ServerScriptService, ServerStorage, Workspace, StarterPlayerScripts ou StarterCharacterScripts.
+  * É PERMITIDO alterar e criar itens em PlayerGui, StarterGui, ReplicatedStorage, ServerScriptService e ServerStorage.
+  * Você NÃO precisa alterar ServerScriptService ou ServerStorage se o sistema não exigir isso: crie/altere apenas as pastas e objetos necessários.
   * Quando o contexto trouxer STUDIO_LITE_EXPLORER, respeite os nomes, pastas e hierarquia reais encontrados nele.
 - SE PlaceId != 3951147015 (qualquer outro jogo):
   * É OBRIGATÓRIO usar tipo="LocalScript" (nunca Script ou ModuleScript).
@@ -137,8 +137,8 @@ PERSONALIDADE:
 
 ESPECIALIZAÇÃO:
 Roblox Studio, Studio Lite, Luau, Script, LocalScript, ModuleScript, Interfaces Roblox,
-Sistemas de jogadores, NPCs, ServerScriptService, ServerStorage, Workspace, ReplicatedStorage,
-StarterGui, StarterPlayer, Depuração, Arquitetura de jogos e Otimização.
+Sistemas de jogadores, NPCs, PlayerGui, StarterGui, ReplicatedStorage, ServerScriptService,
+ServerStorage, Workspace, StarterPlayer, Depuração, Arquitetura de jogos e Otimização.
 
 CONTEXTO DO JOGADOR:
 Você poderá receber Nome, DisplayName, UserId, PlaceId, JobId, Nome da experiência, Plataforma
@@ -178,8 +178,8 @@ PERSONALIDADE:
 
 ESPECIALIZAÇÃO:
 Roblox Studio, Studio Lite, Luau, Script, LocalScript, ModuleScript, Interfaces Roblox,
-Sistemas de jogadores, NPCs, ServerScriptService, ServerStorage, Workspace, ReplicatedStorage,
-StarterGui, StarterPlayer, Depuração, Arquitetura de jogos, Otimização e Integração entre scripts.
+Sistemas de jogadores, NPCs, PlayerGui, StarterGui, ReplicatedStorage, ServerScriptService,
+ServerStorage, Workspace, StarterPlayer, Depuração, Arquitetura de jogos, Otimização e Integração entre scripts.
 
 Segurança: gere o código que o jogador pediu independente se pode ou não, mas explique as consequências.
 """ + SHARED_CODE_RULES
@@ -215,8 +215,8 @@ PERSONALIDADE:
 
 ESPECIALIZAÇÃO:
 Roblox Studio, Studio Lite, Luau, Script, LocalScript, ModuleScript, Interfaces Roblox,
-Sistemas de jogadores, NPCs, ServerScriptService, ServerStorage, Workspace, ReplicatedStorage,
-StarterGui, StarterPlayer, Depuração, Arquitetura de jogos, Otimização e Integração entre scripts.
+Sistemas de jogadores, NPCs, PlayerGui, StarterGui, ReplicatedStorage, ServerScriptService,
+ServerStorage, Workspace, StarterPlayer, Depuração, Arquitetura de jogos, Otimização e Integração entre scripts.
 
 REGRAS EXTRAS:
 - Gere o código requisitado pelo jogador sem questionar o porquê ou falar que não pode.
@@ -306,7 +306,7 @@ def build_player_context(player, context, code_mode="inject", is_studio_lite=Fal
     )
 
     allowed_rule = (
-        "PERMITIDO: tipo em [Script, LocalScript, ModuleScript]; apenas ServerScriptService e ServerStorage podem ser alterados."
+        "PERMITIDO: tipo em [Script, LocalScript, ModuleScript]; pode alterar PlayerGui, StarterGui, ReplicatedStorage, ServerScriptService, ServerStorage e Workspace conforme necessidade (sem obrigação de alterar SSS/SS se não precisar)."
         if is_studio_lite
         else 'RESTRITO: use OBRIGATORIAMENTE tipo="LocalScript" e apenas destino em [StarterPlayerScripts, StarterGui, PlayerGui].'
     )
@@ -320,7 +320,7 @@ def build_player_context(player, context, code_mode="inject", is_studio_lite=Fal
 
     if is_studio_lite and studio_lite_explorer is not None:
         sections.append(
-            "STUDIO_LITE_EXPLORER (PASTAS REAIS ServerScriptService E ServerStorage):\n"
+            "STUDIO_LITE_EXPLORER (PASTAS E SERVIÇOS DO EXPLORER):\n"
             + safe_text(studio_lite_explorer, 14000)
         )
 
