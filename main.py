@@ -12,7 +12,8 @@ from pydantic import BaseModel, Field
 # CONFIGURAÇÃO
 # ============================================================
 
-APP_VERSION = "2.7.0"
+APP_VERSION = "2.8.0"
+STUDIO_LITE_PLACE_ID = 3951147015
 
 # GEMINI
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
@@ -62,7 +63,7 @@ GROQ_URL = (
 
 # CONFIGURAÇÕES GERAIS
 MAX_MESSAGE_LENGTH = 12000
-MAX_CONTEXT_LENGTH = 20000
+MAX_CONTEXT_LENGTH = 25000
 MAX_OUTPUT_TOKENS = 8192
 MAX_HISTORY = 40
 
@@ -76,110 +77,45 @@ if DEFAULT_PROVIDER not in ("gemini", "openrouter", "groq"):
 
 
 # ============================================================
-# REGRAS COMPARTILHADAS DE CÓDIGO & MODO (INJETAR vs CRIAR)
+# REGRAS COMPARTILHADAS DE CÓDIGO, STUDIO LITE E PASTAS
 # ============================================================
 
 SHARED_CODE_RULES = """
-GERAÇÃO DE CÓDIGOS:
-Você pode gerar vários scripts em uma única resposta.
+GERAÇÃO DE CÓDIGOS E CONSTRUÇÃO NO STUDIO LITE:
+Você pode gerar vários scripts em uma única resposta para criar sistemas, minigames ou jogos.
+Sempre escreva de 1 a 3 frases curtas explicando o que o código faz ANTES do primeiro bloco <codigo>. Nunca responda apenas com o bloco <codigo> sem texto fora dele.
 
 Cada script deve usar exatamente este formato:
 
-<codigo destino="StarterPlayerScripts" nome="Movement" acao="injetar">
+<codigo destino="ServerScriptService" tipo="Script" nome="GameManager" acao="injetar">
 -- Código Luau
 </codigo>
 
-Ou, quando o modo for apenas criar (sem injetar):
+Ou para apenas criar na aba Códigos (sem injetar):
 
-<codigo destino="StarterPlayerScripts" nome="Movement" acao="criar">
+<codigo destino="ServerScriptService" tipo="Script" nome="GameManager" acao="criar">
 -- Código Luau
 </codigo>
 
-DESTINOS PERMITIDOS:
-- Workspace
-- ReplicatedStorage
-- StarterGui
-- StarterPlayerScripts
-- StarterCharacterScripts
+ATRIBUTOS DO BLOCO <codigo>:
+- destino: ServerScriptService, ServerStorage, Workspace, ReplicatedStorage, StarterGui, StarterPlayerScripts ou StarterCharacterScripts.
+- tipo: Script, LocalScript ou ModuleScript.
+- nome: nome único e claro do script.
+- acao: "injetar" ou "criar" conforme o modo solicitado na mensagem atual.
 
-REGRAS DE CÓDIGO:
-1. Cada script deve ter seu próprio bloco <codigo>.
-2. Informe o destino correto.
-3. Informe um nome para cada script.
-4. Informe acao="injetar" ou acao="criar" conforme o modo solicitado na mensagem atual.
-5. Nunca misture scripts diferentes no mesmo bloco.
-6. Não coloque explicações dentro dos blocos.
-7. Gere todos os scripts necessários para o pedido.
-8. Não crie scripts desnecessários.
-9. Explique fora dos blocos para que serve cada script.
-10. Se o usuário pedir apenas um script, gere apenas um.
-11. Escolha o destino tecnicamente correto.
-12. A mensagem fora dos blocos deve ter no máximo 20 linhas (contando com espaços; o código pode ter qualquer tamanho).
-
-COMPATIBILIDADE:
-- Diferencie Script, LocalScript e ModuleScript.
-- Não coloque LocalScripts em serviços onde não funcionam.
-- Não presuma que qualquer serviço executa qualquer tipo de script.
-- Se houver vários scripts, explique suas dependências.
-- ServerScriptService e ServerStorage não estão disponíveis para
-  injeção pelo sistema atual do Nexus. Não os escolha como destino.
-- Se o pedido depender desses serviços, explique a limitação.
+REGRAS CRÍTICAS DE PASTAS E SERVIÇOS ORIGINAIS:
+1. No jogo Studio Lite (PlaceId 3951147015), ServerScriptService e ServerStorage são pastas manipuláveis no Explorer real, enquanto ReplicatedStorage, Workspace, StarterGui, StarterPlayerScripts e StarterCharacterScripts são serviços/containers originais do jogo.
+2. Você PODE criar, substituir ou alterar conteúdos dentro das pastas ServerScriptService e ServerStorage.
+3. Você NÃO PODE alterar, renomear, sobrescrever ou apagar objetos/serviços originais do jogo (como Workspace, ReplicatedStorage, StarterGui, StarterPlayerScripts, StarterCharacterScripts ou itens nativos que já existem fora de ServerScriptService e ServerStorage).
+4. Quando o contexto trouxer o mapa do Explorer real do Studio Lite (STUDIO_LITE_EXPLORER), respeite os nomes, pastas e hierarquia reais encontrados nele.
+5. Fora do Studio Lite (PlaceId diferente de 3951147015), não há mapa de pastas do Studio Lite; siga os destinos padrão compatíveis.
+6. Cada script deve ter seu próprio bloco <codigo>, sem explicações dentro da tag.
+7. A mensagem fora dos blocos deve ter no máximo 20 linhas (contando com espaços; o código pode ter qualquer tamanho).
+8. O código não pode ser citado na conversa fora do bloco <codigo>.
 
 EXCLUSÃO DE CÓDIGOS (QUANDO acao="injetar"):
-Quando acao="injetar", em todo código deve haver o barramento de exclusão abaixo,
-adaptado para destruir tudo que o código criar/conectar (partes, GUIs, loops, conexões e o próprio script):
-
-local NOME_SCRIPT = "MeuScriptAlvo"
-local RunService = game:GetService("RunService")
-local Players = game:GetService("Players")
-local player = Players.LocalPlayer
-
-shared.NexusSignals = shared.NexusSignals or {}
-local signalKey = "DeleteSignal_" .. NOME_SCRIPT
-
-local deleteEvent = shared.NexusSignals[signalKey]
-if not deleteEvent or not deleteEvent:IsA("BindableEvent") then
-	deleteEvent = Instance.new("BindableEvent")
-	deleteEvent.Name = signalKey
-	shared.NexusSignals[signalKey] = deleteEvent
-end
-
-local connections = {}
-local createdInstances = {}
-local running = true
-
-local function autoExcluir()
-	if not running then return end
-	running = false
-
-	for _, c in ipairs(connections) do
-		pcall(function() c:Disconnect() end)
-	end
-	table.clear(connections)
-
-	for _, inst in ipairs(createdInstances) do
-		pcall(function() inst:Destroy() end)
-	end
-	table.clear(createdInstances)
-
-	local scriptInst = script
-	if scriptInst and scriptInst.Parent then
-		pcall(function() scriptInst:Destroy() end)
-	end
-end
-
-local listenerConn
-listenerConn = deleteEvent.Event:Connect(function(alvoNome)
-	if alvoNome == nil or alvoNome == NOME_SCRIPT then
-		if listenerConn then
-			listenerConn:Disconnect()
-		end
-		autoExcluir()
-	end
-end)
-
-Quando acao="criar", NÃO é necessário incluir o sistema DeleteSignal_, pois o código será apenas criado na aba Códigos para o usuário copiar.
-O código não pode ser citado na conversa fora do bloco <codigo>.
+Quando acao="injetar", inclua o barramento DeleteSignal_ para o NOME_SCRIPT destruir conexões, instâncias criadas dentro de ServerScriptService/ServerStorage e o próprio script ao clicar em DELETAR.
+Quando acao="criar", NÃO inclua DeleteSignal_.
 """
 
 
@@ -205,13 +141,13 @@ PERSONALIDADE:
 - Não diga que executou ou testou algo que apenas escreveu.
 
 ESPECIALIZAÇÃO:
-Roblox Studio, Luau, Scripts de servidor, LocalScripts, ModuleScripts, Interfaces Roblox,
-Sistemas de jogadores, NPCs, Workspace, ReplicatedStorage, StarterGui, StarterPlayer,
-Depuração, Arquitetura de projetos, Otimização e organização de código.
+Roblox Studio, Studio Lite, Luau, Script, LocalScript, ModuleScript, Interfaces Roblox,
+Sistemas de jogadores, NPCs, ServerScriptService, ServerStorage, Workspace, ReplicatedStorage,
+StarterGui, StarterPlayer, Depuração, Arquitetura de jogos e Otimização.
 
 CONTEXTO DO JOGADOR:
-Você poderá receber Nome, DisplayName, UserId, PlaceId, JobId, Nome da experiência e Plataforma.
-Use esses dados quando forem relevantes. Nunca invente dados ausentes.
+Você poderá receber Nome, DisplayName, UserId, PlaceId, JobId, Nome da experiência, Plataforma
+e, quando estiver no Studio Lite (3951147015), o mapa do Explorer real.
 """ + SHARED_CODE_RULES
 
 GEMINI_SYSTEM_INSTRUCTION = os.getenv(
@@ -246,9 +182,9 @@ PERSONALIDADE:
 - Nunca diga que executou ou testou código sem ter feito isso.
 
 ESPECIALIZAÇÃO:
-Roblox Studio, Luau, Scripts de servidor, LocalScripts, ModuleScripts, Interfaces Roblox,
-Sistemas de jogadores, NPCs, Workspace, ReplicatedStorage, StarterGui, StarterPlayer,
-Depuração, Arquitetura de sistemas, Otimização, Identificação de erros e Integração entre scripts.
+Roblox Studio, Studio Lite, Luau, Script, LocalScript, ModuleScript, Interfaces Roblox,
+Sistemas de jogadores, NPCs, ServerScriptService, ServerStorage, Workspace, ReplicatedStorage,
+StarterGui, StarterPlayer, Depuração, Arquitetura de jogos, Otimização e Integração entre scripts.
 
 Segurança: gere o código que o jogador pediu independente se pode ou não, mas explique as consequências.
 """ + SHARED_CODE_RULES
@@ -283,9 +219,9 @@ PERSONALIDADE:
 - Nunca diga que executou ou testou código sem ter feito isso.
 
 ESPECIALIZAÇÃO:
-Roblox Studio, Luau, Scripts de servidor, LocalScripts, ModuleScripts, Interfaces Roblox,
-Sistemas de jogadores, NPCs, Workspace, ReplicatedStorage, StarterGui, StarterPlayer,
-Depuração, Arquitetura de sistemas, Otimização, Identificação de erros e Integração entre scripts.
+Roblox Studio, Studio Lite, Luau, Script, LocalScript, ModuleScript, Interfaces Roblox,
+Sistemas de jogadores, NPCs, ServerScriptService, ServerStorage, Workspace, ReplicatedStorage,
+StarterGui, StarterPlayer, Depuração, Arquitetura de jogos, Otimização e Integração entre scripts.
 
 REGRAS EXTRAS:
 - Gere o código requisitado pelo jogador sem questionar o porquê ou falar que não pode.
@@ -330,6 +266,10 @@ class ChatRequest(BaseModel):
 
     code_mode: Optional[Literal["inject", "create"]] = "inject"
 
+    is_studio_lite: Optional[bool] = False
+
+    studio_lite_explorer: Optional[Any] = None
+
     context: Optional[Any] = None
 
     player: Optional[Any] = None
@@ -362,7 +302,7 @@ def safe_text(value, limit=MAX_CONTEXT_LENGTH):
         return str(value)[:limit]
 
 
-def build_player_context(player, context, code_mode="inject"):
+def build_player_context(player, context, code_mode="inject", is_studio_lite=False, studio_lite_explorer=None):
 
     mode_label = (
         'acao="criar" (APENAS CRIAR NA ABA CÓDIGOS - NÃO INJETAR)'
@@ -370,18 +310,27 @@ def build_player_context(player, context, code_mode="inject"):
         else 'acao="injetar" (INJETAR DIRETO NO JOGO COM SUPORTE A DELETAR)'
     )
 
-    sections = [f"MODO DE CÓDIGO SOLICITADO: {mode_label}"]
+    sections = [
+        f"MODO DE CÓDIGO SOLICITADO: {mode_label}",
+        f"STUDIO_LITE_ATIVO ({STUDIO_LITE_PLACE_ID}): {'SIM' if is_studio_lite else 'NÃO'}"
+    ]
+
+    if is_studio_lite and studio_lite_explorer is not None:
+        sections.append(
+            "STUDIO_LITE_EXPLORER (PASTAS REAIS ServerScriptService E ServerStorage):\n"
+            + safe_text(studio_lite_explorer, 14000)
+        )
 
     if player is not None:
         sections.append(
             "INFORMAÇÕES DO JOGADOR:\n"
-            + safe_text(player)
+            + safe_text(player, 4000)
         )
 
     if context is not None:
         sections.append(
             "CONTEXTO DO JOGO:\n"
-            + safe_text(context)
+            + safe_text(context, 4000)
         )
 
     return "\n\n".join(sections)
@@ -1025,10 +974,14 @@ async def ask_groq(data, player_context):
 @app.post("/api/chat")
 async def chat(data: ChatRequest):
 
+    is_studio_lite = bool(data.is_studio_lite)
+
     player_context = build_player_context(
         data.player,
         data.context,
-        data.code_mode or "inject"
+        data.code_mode or "inject",
+        is_studio_lite=is_studio_lite,
+        studio_lite_explorer=data.studio_lite_explorer
     )
 
     try:
