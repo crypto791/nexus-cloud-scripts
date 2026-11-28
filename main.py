@@ -13,7 +13,7 @@ from pydantic import BaseModel, Field
 # ============================================================
 
 APP_VERSION = "2.8.1"
-STUDIO_LITE_PLACE_ID = 3951147015
+STUDIO_LITE_PLACE_ID = 10959918411
 
 # GEMINI
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
