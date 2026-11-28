@@ -12,7 +12,7 @@ from pydantic import BaseModel, Field
 # CONFIGURAÇÃO
 # ============================================================
 
-APP_VERSION = "2.8.0"
+APP_VERSION = "2.8.1"
 STUDIO_LITE_PLACE_ID = 3951147015
 
 # GEMINI
@@ -87,34 +87,29 @@ Sempre escreva de 1 a 3 frases curtas explicando o que o código faz ANTES do pr
 
 Cada script deve usar exatamente este formato:
 
-<codigo destino="ServerScriptService" tipo="Script" nome="GameManager" acao="injetar">
+<codigo destino="StarterPlayerScripts" tipo="LocalScript" nome="ExemploScript" acao="injetar">
 -- Código Luau
 </codigo>
 
-Ou para apenas criar na aba Códigos (sem injetar):
+REGRA OBRIGATÓRIA POR PLACEID:
+- SE PlaceId == 3951147015 (Studio Lite):
+  * Pode usar tipo: Script, LocalScript ou ModuleScript.
+  * Pode usar destino: ServerScriptService, ServerStorage, Workspace, ReplicatedStorage, StarterGui, StarterPlayerScripts ou StarterCharacterScripts.
+  * ServerScriptService e ServerStorage são pastas manipuláveis no Explorer real: você PODE criar, substituir ou alterar conteúdos dentro delas.
+  * Você NÃO PODE alterar, renomear, sobrescrever ou apagar objetos/serviços originais do jogo fora de ServerScriptService e ServerStorage.
+  * Quando o contexto trouxer STUDIO_LITE_EXPLORER, respeite os nomes, pastas e hierarquia reais encontrados nele.
+- SE PlaceId != 3951147015 (qualquer outro jogo):
+  * É OBRIGATÓRIO usar tipo="LocalScript" (nunca Script ou ModuleScript).
+  * É OBRIGATÓRIO usar apenas destino="StarterPlayerScripts", destino="StarterGui" ou destino="PlayerGui" (nunca ServerScriptService, ServerStorage, Workspace, ReplicatedStorage ou StarterCharacterScripts).
 
-<codigo destino="ServerScriptService" tipo="Script" nome="GameManager" acao="criar">
--- Código Luau
-</codigo>
-
-ATRIBUTOS DO BLOCO <codigo>:
-- destino: ServerScriptService, ServerStorage, Workspace, ReplicatedStorage, StarterGui, StarterPlayerScripts ou StarterCharacterScripts.
-- tipo: Script, LocalScript ou ModuleScript.
-- nome: nome único e claro do script.
+REGRAS GERAIS:
 - acao: "injetar" ou "criar" conforme o modo solicitado na mensagem atual.
-
-REGRAS CRÍTICAS DE PASTAS E SERVIÇOS ORIGINAIS:
-1. No jogo Studio Lite (PlaceId 3951147015), ServerScriptService e ServerStorage são pastas manipuláveis no Explorer real, enquanto ReplicatedStorage, Workspace, StarterGui, StarterPlayerScripts e StarterCharacterScripts são serviços/containers originais do jogo.
-2. Você PODE criar, substituir ou alterar conteúdos dentro das pastas ServerScriptService e ServerStorage.
-3. Você NÃO PODE alterar, renomear, sobrescrever ou apagar objetos/serviços originais do jogo (como Workspace, ReplicatedStorage, StarterGui, StarterPlayerScripts, StarterCharacterScripts ou itens nativos que já existem fora de ServerScriptService e ServerStorage).
-4. Quando o contexto trouxer o mapa do Explorer real do Studio Lite (STUDIO_LITE_EXPLORER), respeite os nomes, pastas e hierarquia reais encontrados nele.
-5. Fora do Studio Lite (PlaceId diferente de 3951147015), não há mapa de pastas do Studio Lite; siga os destinos padrão compatíveis.
-6. Cada script deve ter seu próprio bloco <codigo>, sem explicações dentro da tag.
-7. A mensagem fora dos blocos deve ter no máximo 20 linhas (contando com espaços; o código pode ter qualquer tamanho).
-8. O código não pode ser citado na conversa fora do bloco <codigo>.
+- Cada script deve ter seu próprio bloco <codigo>, sem explicações dentro da tag.
+- A mensagem fora dos blocos deve ter no máximo 20 linhas (contando com espaços; o código pode ter qualquer tamanho).
+- O código não pode ser citado na conversa fora do bloco <codigo>.
 
 EXCLUSÃO DE CÓDIGOS (QUANDO acao="injetar"):
-Quando acao="injetar", inclua o barramento DeleteSignal_ para o NOME_SCRIPT destruir conexões, instâncias criadas dentro de ServerScriptService/ServerStorage e o próprio script ao clicar em DELETAR.
+Quando acao="injetar", inclua o barramento DeleteSignal_ para o NOME_SCRIPT destruir conexões, instâncias criadas e o próprio script ao clicar em DELETAR.
 Quando acao="criar", NÃO inclua DeleteSignal_.
 """
 
@@ -302,7 +297,7 @@ def safe_text(value, limit=MAX_CONTEXT_LENGTH):
         return str(value)[:limit]
 
 
-def build_player_context(player, context, code_mode="inject", is_studio_lite=False, studio_lite_explorer=None):
+def build_player_context(player, context, code_mode="inject", is_studio_lite=False, studio_lite_explorer=None, place_id=None):
 
     mode_label = (
         'acao="criar" (APENAS CRIAR NA ABA CÓDIGOS - NÃO INJETAR)'
@@ -310,9 +305,17 @@ def build_player_context(player, context, code_mode="inject", is_studio_lite=Fal
         else 'acao="injetar" (INJETAR DIRETO NO JOGO COM SUPORTE A DELETAR)'
     )
 
+    allowed_rule = (
+        "PERMITIDO: tipo em [Script, LocalScript, ModuleScript]; apenas ServerScriptService e ServerStorage podem ser alterados."
+        if is_studio_lite
+        else 'RESTRITO: use OBRIGATORIAMENTE tipo="LocalScript" e apenas destino em [StarterPlayerScripts, StarterGui, PlayerGui].'
+    )
+
     sections = [
         f"MODO DE CÓDIGO SOLICITADO: {mode_label}",
-        f"STUDIO_LITE_ATIVO ({STUDIO_LITE_PLACE_ID}): {'SIM' if is_studio_lite else 'NÃO'}"
+        f"PLACE_ID_ATUAL: {place_id if place_id is not None else 'desconhecido'}",
+        f"STUDIO_LITE_ATIVO ({STUDIO_LITE_PLACE_ID}): {'SIM' if is_studio_lite else 'NÃO'}",
+        f"REGRA_DE_TIPOS_E_DESTINOS: {allowed_rule}"
     ]
 
     if is_studio_lite and studio_lite_explorer is not None:
@@ -974,14 +977,21 @@ async def ask_groq(data, player_context):
 @app.post("/api/chat")
 async def chat(data: ChatRequest):
 
-    is_studio_lite = bool(data.is_studio_lite)
+    place_id = None
+    if isinstance(data.context, dict) and data.context.get("PlaceId") is not None:
+        place_id = data.context.get("PlaceId")
+    elif isinstance(data.player, dict) and data.player.get("PlaceId") is not None:
+        place_id = data.player.get("PlaceId")
+
+    is_studio_lite = bool(data.is_studio_lite) or (place_id == STUDIO_LITE_PLACE_ID)
 
     player_context = build_player_context(
         data.player,
         data.context,
         data.code_mode or "inject",
         is_studio_lite=is_studio_lite,
-        studio_lite_explorer=data.studio_lite_explorer
+        studio_lite_explorer=data.studio_lite_explorer,
+        place_id=place_id
     )
 
     try:
