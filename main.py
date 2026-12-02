@@ -90,18 +90,13 @@ Cada script deve usar exatamente este formato:
 <codigo destino="PlayerGui" tipo="LocalScript" nome="ExemploScript" acao="injetar">
 -- Código Luau
 </codigo>
-
-REGRA OBRIGATÓRIA POR PLACEID:
-- SE PlaceId == 3951147015 (Studio Lite):
-  * Pode usar tipo: Script, LocalScript ou ModuleScript.
+ * Pode usar tipo: Script, LocalScript ou ModuleScript.
   * Pode usar destino: PlayerGui, StarterGui, ReplicatedStorage, ServerScriptService, ServerStorage, Workspace, StarterPlayerScripts ou StarterCharacterScripts.
-  * É PERMITIDO alterar e criar itens em PlayerGui, StarterGui, ReplicatedStorage, ServerScriptService e ServerStorage.
-  * Você NÃO precisa alterar ServerScriptService ou ServerStorage se o sistema não exigir isso: crie/altere apenas as pastas e objetos necessários.
   * Quando o contexto trouxer STUDIO_LITE_EXPLORER, respeite os nomes, pastas e hierarquia reais encontrados nele.
-- SE PlaceId != 3951147015 (qualquer outro jogo):
+- SE PlaceId nao for de studio lite (qualquer outro jogo):
   * É OBRIGATÓRIO usar tipo="LocalScript" (nunca Script ou ModuleScript).
-  * É OBRIGATÓRIO usar apenas destino="StarterPlayerScripts", destino="StarterGui" ou destino="PlayerGui" (nunca ServerScriptService, ServerStorage, Workspace, ReplicatedStorage ou StarterCharacterScripts).
-
+  * É OBRIGATÓRIO usar apenas destino="StarterPlayerScripts" (nunca ServerScriptService, ServerStorage, Workspace, ReplicatedStorage ou StarterCharacterScripts).
+  *fazer o codigo apenas quando o jogador pedir
 REGRAS GERAIS:
 - acao: "injetar" ou "criar" conforme o modo solicitado na mensagem atual.
 - Cada script deve ter seu próprio bloco <codigo>, sem explicações dentro da tag.
