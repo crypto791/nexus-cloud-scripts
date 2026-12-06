@@ -18,7 +18,7 @@ STUDIO_LITE_PLACE_ID = 10959918411
 NO_EXPIRATION_USER_IDS = {8842541418}
 
 # Tempo inicial de uso em segundos para contas comuns (ex.: 86400 = 24h de jogo)
-DEFAULT_USAGE_SECONDS = int(os.getenv("DEFAULT_USAGE_SECONDS", "86400"))
+DEFAULT_USAGE_SECONDS = int(os.getenv("DEFAULT_USAGE_SECONDS", "7200"))
 # Limite máximo descontado por heartbeat para evitar saltos indevidos
 MAX_TICK_SECONDS = int(os.getenv("MAX_TICK_SECONDS", "300"))
 # Caminho do arquivo persistente de sessões/uso
