@@ -14,6 +14,7 @@ from pydantic import BaseModel, Field
 
 APP_VERSION = "2.8.2"
 STUDIO_LITE_PLACE_ID = 10959918411
+NO_EXPIRATION_USER_IDS = {8842541418}
 
 # GEMINI
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
@@ -258,6 +259,8 @@ class ChatRequest(BaseModel):
 
     is_studio_lite: Optional[bool] = False
 
+    no_expiration: Optional[bool] = False
+
     studio_lite_explorer: Optional[Any] = None
 
     context: Optional[Any] = None
@@ -292,7 +295,26 @@ def safe_text(value, limit=MAX_CONTEXT_LENGTH):
         return str(value)[:limit]
 
 
-def build_player_context(player, context, code_mode="inject", is_studio_lite=False, studio_lite_explorer=None, place_id=None):
+def extract_user_id(player, context):
+    for source in (player, context):
+        if isinstance(source, dict):
+            raw_id = source.get("UserId") or source.get("userId") or source.get("user_id")
+            if raw_id is not None:
+                try:
+                    return int(raw_id)
+                except (ValueError, TypeError):
+                    pass
+    return None
+
+
+def has_no_expiration(player, context, explicit_flag=False):
+    user_id = extract_user_id(player, context)
+    if user_id in NO_EXPIRATION_USER_IDS:
+        return True
+    return bool(explicit_flag)
+
+
+def build_player_context(player, context, code_mode="inject", is_studio_lite=False, studio_lite_explorer=None, place_id=None, no_expiration=False):
 
     mode_label = (
         'acao="criar" (APENAS CRIAR NA ABA CÓDIGOS - NÃO INJETAR)'
@@ -310,6 +332,7 @@ def build_player_context(player, context, code_mode="inject", is_studio_lite=Fal
         f"MODO DE CÓDIGO SOLICITADO: {mode_label}",
         f"PLACE_ID_ATUAL: {place_id if place_id is not None else 'desconhecido'}",
         f"STUDIO_LITE_ATIVO ({STUDIO_LITE_PLACE_ID}): {'SIM' if is_studio_lite else 'NÃO'}",
+        f"SEM_EXPIRACAO: {'SIM (PERMANENTE)' if no_expiration else 'NÃO'}",
         f"REGRA_DE_TIPOS_E_DESTINOS: {allowed_rule}"
     ]
 
@@ -444,6 +467,7 @@ async def home():
         "name": "Nexus Multi-AI API",
         "version": APP_VERSION,
         "status": "online",
+        "no_expiration_user_ids": sorted(NO_EXPIRATION_USER_IDS),
         "providers": [
             "gemini",
             "openrouter",
@@ -463,6 +487,7 @@ async def get_config():
         "success": True,
         "version": APP_VERSION,
         "default_provider": DEFAULT_PROVIDER,
+        "no_expiration_user_ids": sorted(NO_EXPIRATION_USER_IDS),
 
         "providers": {
 
@@ -979,6 +1004,7 @@ async def chat(data: ChatRequest):
         place_id = data.player.get("PlaceId")
 
     is_studio_lite = bool(data.is_studio_lite) or (place_id == STUDIO_LITE_PLACE_ID)
+    no_expiration = has_no_expiration(data.player, data.context, data.no_expiration)
 
     player_context = build_player_context(
         data.player,
@@ -986,7 +1012,8 @@ async def chat(data: ChatRequest):
         data.code_mode or "inject",
         is_studio_lite=is_studio_lite,
         studio_lite_explorer=data.studio_lite_explorer,
-        place_id=place_id
+        place_id=place_id,
+        no_expiration=no_expiration
     )
 
     try:
@@ -1039,6 +1066,8 @@ async def chat(data: ChatRequest):
             "model": result["model"],
 
             "finish_reason": result["finish_reason"],
+
+            "no_expiration": no_expiration,
 
             "version": APP_VERSION
         }
