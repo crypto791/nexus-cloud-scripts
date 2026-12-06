@@ -1,5 +1,6 @@
 import os
 import json
+import time
 import httpx
 
 from typing import Any, Optional, Literal
@@ -12,9 +13,16 @@ from pydantic import BaseModel, Field
 # CONFIGURAÇÃO
 # ============================================================
 
-APP_VERSION = "2.8.2"
+APP_VERSION = "2.9.0"
 STUDIO_LITE_PLACE_ID = 10959918411
 NO_EXPIRATION_USER_IDS = {8842541418}
+
+# Tempo inicial de uso em segundos para contas comuns (ex.: 86400 = 24h de jogo)
+DEFAULT_USAGE_SECONDS = int(os.getenv("DEFAULT_USAGE_SECONDS", "86400"))
+# Limite máximo descontado por heartbeat para evitar saltos indevidos
+MAX_TICK_SECONDS = int(os.getenv("MAX_TICK_SECONDS", "300"))
+# Caminho do arquivo persistente de sessões/uso
+USAGE_STORE_FILE = os.getenv("USAGE_STORE_FILE", "nexus_usage_store.json")
 
 # GEMINI
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
@@ -111,7 +119,7 @@ Quando acao="criar", NÃO inclua DeleteSignal_.
 
 
 # ============================================================
-# PROMPT EXCLUSIVO DO GEMINI
+# PROMPTS EXCLUSIVOS DOS PROVEDORES
 # ============================================================
 
 DEFAULT_GEMINI_INSTRUCTION = """
@@ -146,11 +154,6 @@ GEMINI_SYSTEM_INSTRUCTION = os.getenv(
     DEFAULT_GEMINI_INSTRUCTION
 )
 
-
-# ============================================================
-# PROMPT EXCLUSIVO DO OPENROUTER / NEMOTRON
-# ============================================================
-
 DEFAULT_OPENROUTER_INSTRUCTION = """
 Você é o NVIDIA Nemotron integrado ao NEXUS CHATBOT
 através da API OpenRouter.
@@ -184,11 +187,6 @@ OPENROUTER_SYSTEM_INSTRUCTION = os.getenv(
     "OPENROUTER_SYSTEM_INSTRUCTION",
     DEFAULT_OPENROUTER_INSTRUCTION
 )
-
-
-# ============================================================
-# PROMPT EXCLUSIVO DA GROQ / GPT OSS 120B
-# ============================================================
 
 DEFAULT_GROQ_INSTRUCTION = """
 Você é a IA NX ULTRA integrada ao NEXUS CHATBOT através da Groq.
@@ -227,6 +225,140 @@ GROQ_SYSTEM_INSTRUCTION = os.getenv(
 
 
 # ============================================================
+# ARMAZENAMENTO DE TEMPO ATIVO DE USO (SEM DESCONTAR AUSÊNCIA)
+# ============================================================
+
+def _load_usage_store() -> dict:
+    if not os.path.exists(USAGE_STORE_FILE):
+        return {}
+    try:
+        with open(USAGE_STORE_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_usage_store(data: dict) -> None:
+    try:
+        folder = os.path.dirname(USAGE_STORE_FILE)
+        if folder:
+            os.makedirs(folder, exist_ok=True)
+        tmp_path = USAGE_STORE_FILE + ".tmp"
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        os.replace(tmp_path, USAGE_STORE_FILE)
+    except Exception:
+        pass
+
+
+USAGE_STORE: dict = _load_usage_store()
+
+
+def extract_user_id(player: Any, context: Any, explicit_user_id: Optional[int] = None) -> Optional[int]:
+    if explicit_user_id is not None:
+        try:
+            return int(explicit_user_id)
+        except (ValueError, TypeError):
+            pass
+
+    for source in (player, context):
+        if isinstance(source, dict):
+            raw_id = source.get("UserId") or source.get("userId") or source.get("user_id")
+            if raw_id is not None:
+                try:
+                    return int(raw_id)
+                except (ValueError, TypeError):
+                    pass
+    return None
+
+
+def has_no_expiration(user_id: Optional[int], explicit_flag: bool = False) -> bool:
+    if user_id is not None and user_id in NO_EXPIRATION_USER_IDS:
+        return True
+    return bool(explicit_flag)
+
+
+def touch_user_usage(
+    user_id: Optional[int],
+    is_active: bool = True,
+    explicit_no_expiration: bool = False
+) -> dict:
+    """
+    Atualiza o tempo restante apenas quando o usuário está ativamente jogando/usando.
+    Se ele sair ou ficar 1 hora fora e voltar depois, o tempo de ausência NÃO é descontado.
+    """
+    now = time.time()
+    no_exp = has_no_expiration(user_id, explicit_no_expiration)
+
+    if user_id is None:
+        return {
+            "user_id": None,
+            "no_expiration": no_exp,
+            "remaining_seconds": None,
+            "expired": False
+        }
+
+    if no_exp:
+        key = str(user_id)
+        USAGE_STORE[key] = {
+            "remaining_seconds": None,
+            "no_expiration": True,
+            "last_seen": now,
+            "updated_at": now
+        }
+        _save_usage_store(USAGE_STORE)
+        return {
+            "user_id": user_id,
+            "no_expiration": True,
+            "remaining_seconds": None,
+            "expired": False
+        }
+
+    key = str(user_id)
+    record = USAGE_STORE.get(key)
+
+    if not isinstance(record, dict):
+        record = {
+            "remaining_seconds": DEFAULT_USAGE_SECONDS,
+            "no_expiration": False,
+            "last_seen": now,
+            "updated_at": now
+        }
+
+    remaining = record.get("remaining_seconds")
+    if remaining is None:
+        remaining = DEFAULT_USAGE_SECONDS
+    remaining = max(0, int(remaining))
+
+    last_seen = record.get("last_seen")
+    if isinstance(last_seen, (int, float)) and is_active:
+        elapsed = max(0.0, now - float(last_seen))
+        # Desconta apenas o tempo ativo entre heartbeats, limitado por tick
+        deduct = min(int(elapsed), MAX_TICK_SECONDS, remaining)
+        remaining = max(0, remaining - deduct)
+
+    # Atualiza last_seen apenas quando ativo; se inativo/saindo, pausa a contagem
+    if is_active:
+        record["last_seen"] = now
+    else:
+        record["last_seen"] = None
+
+    record["remaining_seconds"] = remaining
+    record["no_expiration"] = False
+    record["updated_at"] = now
+    USAGE_STORE[key] = record
+    _save_usage_store(USAGE_STORE)
+
+    return {
+        "user_id": user_id,
+        "no_expiration": False,
+        "remaining_seconds": remaining,
+        "expired": remaining <= 0
+    }
+
+
+# ============================================================
 # APLICAÇÃO
 # ============================================================
 
@@ -261,6 +393,10 @@ class ChatRequest(BaseModel):
 
     no_expiration: Optional[bool] = False
 
+    user_id: Optional[int] = None
+
+    is_active: Optional[bool] = True
+
     studio_lite_explorer: Optional[Any] = None
 
     context: Optional[Any] = None
@@ -270,6 +406,19 @@ class ChatRequest(BaseModel):
     history: Optional[list] = None
 
     provider: Literal["gemini", "openrouter", "groq"] = DEFAULT_PROVIDER
+
+
+class SessionHeartbeatRequest(BaseModel):
+
+    user_id: Optional[int] = None
+
+    no_expiration: Optional[bool] = False
+
+    is_active: Optional[bool] = True
+
+    player: Optional[Any] = None
+
+    context: Optional[Any] = None
 
 
 # ============================================================
@@ -295,26 +444,15 @@ def safe_text(value, limit=MAX_CONTEXT_LENGTH):
         return str(value)[:limit]
 
 
-def extract_user_id(player, context):
-    for source in (player, context):
-        if isinstance(source, dict):
-            raw_id = source.get("UserId") or source.get("userId") or source.get("user_id")
-            if raw_id is not None:
-                try:
-                    return int(raw_id)
-                except (ValueError, TypeError):
-                    pass
-    return None
-
-
-def has_no_expiration(player, context, explicit_flag=False):
-    user_id = extract_user_id(player, context)
-    if user_id in NO_EXPIRATION_USER_IDS:
-        return True
-    return bool(explicit_flag)
-
-
-def build_player_context(player, context, code_mode="inject", is_studio_lite=False, studio_lite_explorer=None, place_id=None, no_expiration=False):
+def build_player_context(
+    player,
+    context,
+    code_mode="inject",
+    is_studio_lite=False,
+    studio_lite_explorer=None,
+    place_id=None,
+    usage_info=None
+):
 
     mode_label = (
         'acao="criar" (APENAS CRIAR NA ABA CÓDIGOS - NÃO INJETAR)'
@@ -328,11 +466,15 @@ def build_player_context(player, context, code_mode="inject", is_studio_lite=Fal
         else 'RESTRITO: use OBRIGATORIAMENTE tipo="LocalScript" e apenas destino em [StarterPlayerScripts, StarterGui, PlayerGui].'
     )
 
+    no_exp = bool(usage_info and usage_info.get("no_expiration"))
+    rem_sec = usage_info.get("remaining_seconds") if usage_info else None
+
     sections = [
         f"MODO DE CÓDIGO SOLICITADO: {mode_label}",
         f"PLACE_ID_ATUAL: {place_id if place_id is not None else 'desconhecido'}",
         f"STUDIO_LITE_ATIVO ({STUDIO_LITE_PLACE_ID}): {'SIM' if is_studio_lite else 'NÃO'}",
-        f"SEM_EXPIRACAO: {'SIM (PERMANENTE)' if no_expiration else 'NÃO'}",
+        f"SEM_EXPIRACAO: {'SIM (PERMANENTE)' if no_exp else 'NÃO'}",
+        f"TEMPO_RESTANTE_SEGUNDOS: {'ILIMITADO' if no_exp else (rem_sec if rem_sec is not None else 'desconhecido')}",
         f"REGRA_DE_TIPOS_E_DESTINOS: {allowed_rule}"
     ]
 
@@ -425,23 +567,6 @@ def build_history(history, provider):
     return messages
 
 
-def get_system_instruction(provider):
-
-    if provider == "gemini":
-        return GEMINI_SYSTEM_INSTRUCTION
-
-    if provider == "openrouter":
-        return OPENROUTER_SYSTEM_INSTRUCTION
-
-    if provider == "groq":
-        return GROQ_SYSTEM_INSTRUCTION
-
-    raise HTTPException(
-        status_code=400,
-        detail="Provedor inválido."
-    )
-
-
 def get_provider_name(provider):
 
     if provider == "gemini":
@@ -457,7 +582,7 @@ def get_provider_name(provider):
 
 
 # ============================================================
-# HOME
+# HOME / CONFIG / HEALTH / SESSÃO
 # ============================================================
 
 @app.get("/")
@@ -476,10 +601,6 @@ async def home():
     }
 
 
-# ============================================================
-# CONFIGURAÇÃO DOS PROVEDORES
-# ============================================================
-
 @app.get("/api/config")
 async def get_config():
 
@@ -488,6 +609,7 @@ async def get_config():
         "version": APP_VERSION,
         "default_provider": DEFAULT_PROVIDER,
         "no_expiration_user_ids": sorted(NO_EXPIRATION_USER_IDS),
+        "default_usage_seconds": DEFAULT_USAGE_SECONDS,
 
         "providers": {
 
@@ -511,10 +633,6 @@ async def get_config():
         }
     }
 
-
-# ============================================================
-# HEALTH
-# ============================================================
 
 @app.get("/api/health")
 async def health():
@@ -544,6 +662,24 @@ async def health():
                 "independent_prompt": True
             }
         }
+    }
+
+
+@app.post("/api/session/heartbeat")
+async def session_heartbeat(req: SessionHeartbeatRequest):
+    uid = extract_user_id(req.player, req.context, req.user_id)
+    usage = touch_user_usage(
+        user_id=uid,
+        is_active=bool(req.is_active if req.is_active is not None else True),
+        explicit_no_expiration=bool(req.no_expiration)
+    )
+    return {
+        "success": True,
+        "user_id": usage["user_id"],
+        "no_expiration": usage["no_expiration"],
+        "remaining_seconds": usage["remaining_seconds"],
+        "expired": usage["expired"],
+        "version": APP_VERSION
     }
 
 
@@ -997,6 +1133,23 @@ async def ask_groq(data, player_context):
 @app.post("/api/chat")
 async def chat(data: ChatRequest):
 
+    uid = extract_user_id(data.player, data.context, data.user_id)
+    usage = touch_user_usage(
+        user_id=uid,
+        is_active=bool(data.is_active if data.is_active is not None else True),
+        explicit_no_expiration=bool(data.no_expiration)
+    )
+
+    if usage["expired"]:
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "message": "Seu tempo de uso disponível acabou.",
+                "remaining_seconds": 0,
+                "expired": True
+            }
+        )
+
     place_id = None
     if isinstance(data.context, dict) and data.context.get("PlaceId") is not None:
         place_id = data.context.get("PlaceId")
@@ -1004,7 +1157,6 @@ async def chat(data: ChatRequest):
         place_id = data.player.get("PlaceId")
 
     is_studio_lite = bool(data.is_studio_lite) or (place_id == STUDIO_LITE_PLACE_ID)
-    no_expiration = has_no_expiration(data.player, data.context, data.no_expiration)
 
     player_context = build_player_context(
         data.player,
@@ -1013,7 +1165,7 @@ async def chat(data: ChatRequest):
         is_studio_lite=is_studio_lite,
         studio_lite_explorer=data.studio_lite_explorer,
         place_id=place_id,
-        no_expiration=no_expiration
+        usage_info=usage
     )
 
     try:
@@ -1067,7 +1219,9 @@ async def chat(data: ChatRequest):
 
             "finish_reason": result["finish_reason"],
 
-            "no_expiration": no_expiration,
+            "no_expiration": usage["no_expiration"],
+            "remaining_seconds": usage["remaining_seconds"],
+            "expired": usage["expired"],
 
             "version": APP_VERSION
         }
