@@ -89,7 +89,7 @@ class AuditRecord:
 class HiveTaskDetector:
     SIMPLE_CHAT_PATTERNS = [
         re.compile(
-            r"^\s*(oi+|ol[aá]+|opa|eai|e a[ií]|salve|fala|bom dia|boa tarde|boa noite|tudo bem\??|tudo bom\??|como vai\??|valeu|obrigad[oa]|vlw|blz| beleza)\s*[!.?]*\s*$",
+            r"^\s*(oi+|ol[aá]+|opa|eai|e a[ií]|salve|fala|bom dia|boa tarde|boa noite|tudo bem\??|tudo bom\??|como vai\??|valeu|obrigad[oa]|vlw|blz|beleza)\s*[!.?]*\s*$",
             re.I,
         ),
     ]
@@ -440,7 +440,6 @@ class NexusHiveEngine:
             })
 
     def _preserve_existing_code_if_needed(self, previous_output: str, candidate_output: str) -> str:
-        """Se a saída anterior já contém blocos <codigo> e a nova não contém nenhum, preserva os blocos anteriores."""
         prev_blocks = _extract_code_blocks(previous_output)
         if prev_blocks and not _has_code_block(candidate_output):
             preserved = "\n\n".join(prev_blocks)
@@ -610,7 +609,6 @@ class NexusHiveEngine:
 
         expects_code = bool("<codigo" in prompt or "```" in prompt or re.search(r"\b(c[oó]digo|script|localscript|modulescript|infjump|jump)\b", prompt, re.I))
 
-        # Qwen (coder): NUNCA pode dar SKIP; sempre cria a base inicial.
         coder_sys = (
             f"Você é {self.agents['coder'].display_name} ({', '.join(self.agents['coder'].roles)}) no NEXUS HIVE.\n"
             "Você é o criador principal: NÃO responda apenas SKIP. Sempre gere a implementação/resposta inicial completa.\n"
@@ -677,7 +675,6 @@ class NexusHiveEngine:
         for round_num in range(1, self.MAX_AUDIT_CYCLES + 1):
             rounds_executed = round_num
 
-            # 1. Otimizador (pode dar SKIP e manter current_output intacto)
             opt_sys = (
                 f"Você é {self.agents['optimizer'].display_name} ({', '.join(self.agents['optimizer'].roles)}) no NEXUS HIVE.\n"
                 "Receba a saída da etapa anterior, melhore apenas se houver ganho real, "
@@ -716,7 +713,6 @@ class NexusHiveEngine:
                     "timestamp": time.time(),
                 })
 
-            # 2. Revisão rápida (pode dar SKIP e manter current_output intacto)
             qfix_sys = (
                 f"Você é {self.agents['quick_fixer'].display_name} ({', '.join(self.agents['quick_fixer'].roles)}) no NEXUS HIVE.\n"
                 "Revise a saída anterior apenas se houver falha concreta; devolva a versão completa.\n"
@@ -753,7 +749,6 @@ class NexusHiveEngine:
                     "timestamp": time.time(),
                 })
 
-            # 3. Analista (pode dar SKIP e manter current_output intacto)
             analyst_sys = (
                 f"Você é {self.agents['analyst'].display_name} ({', '.join(self.agents['analyst'].roles)}) no NEXUS HIVE.\n"
                 "Analise a saída atual e aplique melhorias apenas se necessário, devolvendo a versão completa. "
@@ -790,7 +785,6 @@ class NexusHiveEngine:
                     "timestamp": time.time(),
                 })
 
-            # 4. Auditoria final com NVIDIA Nemotron: NUNCA pode dar SKIP; audita o estado atual do código.
             tech_errors = validate_code_structure(current_output, expects_code, is_studio_lite)
             auditor_sys = (
                 f"Você é {self.agents['auditor'].display_name} ({', '.join(self.agents['auditor'].roles)}) no NEXUS HIVE.\n"
@@ -818,7 +812,6 @@ class NexusHiveEngine:
 
             audit_rec = self._parse_audit(audit_raw, tech_errors, failures_log)
             audit_rec.round = round_num
-            # Mesmo que a auditoria aponte ressalvas, current_output é entregue no estado atual.
             approved = bool(current_output.strip()) and (audit_rec.approved or len(tech_errors) == 0 or _has_code_block(current_output))
             audit_records.append({
                 "round": audit_rec.round,
