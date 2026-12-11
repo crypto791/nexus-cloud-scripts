@@ -3,11 +3,14 @@ import json
 import time
 import httpx
 
+from types import SimpleNamespace
 from typing import Any, Optional, Literal
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
+
+from hive_engine import HiveTaskDetector, NexusHiveEngine
 
 # ============================================================
 # CONFIGURAÇÃO
@@ -58,7 +61,7 @@ OPENROUTER_APP_NAME = os.getenv(
     "Nexus Chatbot"
 )
 
-# GROQ / GPT OSS 120B
+# GROQ / GPT OSS 120B (cliente único compartilhado pelos modelos Groq no HIVE)
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
 
 GROQ_MODEL = os.getenv(
@@ -336,11 +339,9 @@ def touch_user_usage(
     last_seen = record.get("last_seen")
     if isinstance(last_seen, (int, float)) and is_active:
         elapsed = max(0.0, now - float(last_seen))
-        # Desconta apenas o tempo ativo entre heartbeats, limitado por tick
         deduct = min(int(elapsed), MAX_TICK_SECONDS, remaining)
         remaining = max(0, remaining - deduct)
 
-    # Atualiza last_seen apenas quando ativo; se inativo/saindo, pausa a contagem
     if is_active:
         record["last_seen"] = now
     else:
@@ -599,7 +600,8 @@ async def home():
             "gemini",
             "openrouter",
             "groq"
-        ]
+        ],
+        "hive_enabled": True
     }
 
 
@@ -689,14 +691,18 @@ async def session_heartbeat(req: SessionHeartbeatRequest):
 # GEMINI
 # ============================================================
 
-async def ask_gemini(data, player_context):
+async def ask_gemini(data, player_context, model_override: Optional[str] = None):
 
     if not GEMINI_API_KEY:
 
-        raise HTTPException(
-            status_code=503,
-            detail="GEMINI_API_KEY não configurada."
-        )
+        raise RuntimeError("GEMINI_API_KEY não configurada.")
+
+    active_model = model_override or GEMINI_MODEL
+    endpoint_url = (
+        "https://generativelanguage.googleapis.com/v1beta/models/"
+        + active_model
+        + ":generateContent"
+    )
 
     contents = build_history(
         data.history,
@@ -740,7 +746,7 @@ async def ask_gemini(data, player_context):
     async with httpx.AsyncClient(timeout=90) as client:
 
         response = await client.post(
-            GEMINI_URL,
+            endpoint_url,
             params={
                 "key": GEMINI_API_KEY
             },
@@ -754,34 +760,22 @@ async def ask_gemini(data, player_context):
         except ValueError:
             error_data = response.text[:2000]
 
-        raise HTTPException(
-            status_code=502,
-            detail={
-                "message": "Erro retornado pelo Gemini.",
-                "gemini_status": response.status_code,
-                "response": error_data
-            }
+        raise RuntimeError(
+            f"Erro {response.status_code} no Gemini: {error_data}"
         )
 
     try:
         result = response.json()
     except ValueError:
 
-        raise HTTPException(
-            status_code=502,
-            detail="Resposta inválida do Gemini."
-        )
+        raise RuntimeError("Resposta inválida do Gemini.")
 
     candidates = result.get("candidates", [])
 
     if not candidates:
 
-        raise HTTPException(
-            status_code=502,
-            detail={
-                "message": "Gemini não retornou uma resposta.",
-                "feedback": result.get("promptFeedback", {})
-            }
+        raise RuntimeError(
+            f"Gemini não retornou resposta: {result.get('promptFeedback', {})}"
         )
 
     candidate = candidates[0]
@@ -800,18 +794,18 @@ async def ask_gemini(data, player_context):
 
     if not reply:
 
-        raise HTTPException(
-            status_code=502,
-            detail={
-                "message": "Resposta vazia do Gemini.",
-                "finish_reason": candidate.get("finishReason")
-            }
+        raise RuntimeError(
+            f"Resposta vazia do Gemini (finishReason={candidate.get('finishReason')})."
         )
+
+    usage_meta = result.get("usageMetadata") or {}
 
     return {
         "reply": reply,
-        "model": GEMINI_MODEL,
-        "finish_reason": candidate.get("finishReason")
+        "model": active_model,
+        "finish_reason": candidate.get("finishReason"),
+        "input_tokens": int(usage_meta.get("promptTokenCount") or 0),
+        "output_tokens": int(usage_meta.get("candidatesTokenCount") or 0),
     }
 
 
@@ -819,14 +813,13 @@ async def ask_gemini(data, player_context):
 # OPENROUTER / NVIDIA NEMOTRON
 # ============================================================
 
-async def ask_openrouter(data, player_context):
+async def ask_openrouter(data, player_context, model_override: Optional[str] = None):
 
     if not OPENROUTER_API_KEY:
 
-        raise HTTPException(
-            status_code=503,
-            detail="OPENROUTER_API_KEY não configurada."
-        )
+        raise RuntimeError("OPENROUTER_API_KEY não configurada.")
+
+    active_model = model_override or OPENROUTER_MODEL
 
     messages = [
         {
@@ -856,7 +849,7 @@ async def ask_openrouter(data, player_context):
 
     payload = {
 
-        "model": OPENROUTER_MODEL,
+        "model": active_model,
 
         "messages": messages,
 
@@ -912,35 +905,19 @@ async def ask_openrouter(data, player_context):
                 "Chave OPENROUTER_API_KEY inválida ou não autorizada."
             )
 
-        raise HTTPException(
-            status_code=502,
-            detail={
-                "message": status_message,
-                "openrouter_status": response.status_code,
-                "response": error_data
-            }
-        )
+        raise RuntimeError(f"{status_message} (status={response.status_code}): {error_data}")
 
     try:
         result = response.json()
     except ValueError:
 
-        raise HTTPException(
-            status_code=502,
-            detail="Resposta inválida do OpenRouter."
-        )
+        raise RuntimeError("Resposta inválida do OpenRouter.")
 
     choices = result.get("choices", [])
 
     if not choices:
 
-        raise HTTPException(
-            status_code=502,
-            detail={
-                "message": "OpenRouter não retornou uma resposta.",
-                "response": result
-            }
-        )
+        raise RuntimeError(f"OpenRouter não retornou resposta: {result}")
 
     choice = choices[0]
 
@@ -959,33 +936,32 @@ async def ask_openrouter(data, player_context):
 
     if not isinstance(reply, str) or not reply.strip():
 
-        raise HTTPException(
-            status_code=502,
-            detail={
-                "message": "A resposta do OpenRouter veio vazia.",
-                "finish_reason": choice.get("finish_reason")
-            }
+        raise RuntimeError(
+            f"Resposta vazia do OpenRouter (finish_reason={choice.get('finish_reason')})."
         )
+
+    usage_meta = result.get("usage") or {}
 
     return {
         "reply": reply,
-        "model": result.get("model", OPENROUTER_MODEL),
-        "finish_reason": choice.get("finish_reason")
+        "model": result.get("model", active_model),
+        "finish_reason": choice.get("finish_reason"),
+        "input_tokens": int(usage_meta.get("prompt_tokens") or 0),
+        "output_tokens": int(usage_meta.get("completion_tokens") or 0),
     }
 
 
 # ============================================================
-# GROQ / GPT OSS 120B
+# GROQ / MODELOS GROQ COMPARTILHADOS
 # ============================================================
 
-async def ask_groq(data, player_context):
+async def ask_groq(data, player_context, model_override: Optional[str] = None):
 
     if not GROQ_API_KEY:
 
-        raise HTTPException(
-            status_code=503,
-            detail="GROQ_API_KEY não configurada."
-        )
+        raise RuntimeError("GROQ_API_KEY não configurada.")
+
+    active_model = model_override or GROQ_MODEL
 
     messages = [
         {
@@ -1014,7 +990,7 @@ async def ask_groq(data, player_context):
     })
 
     payload = {
-        "model": GROQ_MODEL,
+        "model": active_model,
         "messages": messages,
         "max_completion_tokens": MAX_OUTPUT_TOKENS,
         "reasoning_effort": "medium",
@@ -1066,35 +1042,19 @@ async def ask_groq(data, player_context):
                 "Verifique o modelo e os parâmetros enviados."
             )
 
-        raise HTTPException(
-            status_code=502,
-            detail={
-                "message": status_message,
-                "groq_status": response.status_code,
-                "response": error_data
-            }
-        )
+        raise RuntimeError(f"{status_message} (status={response.status_code}): {error_data}")
 
     try:
         result = response.json()
     except ValueError:
 
-        raise HTTPException(
-            status_code=502,
-            detail="Resposta inválida da Groq."
-        )
+        raise RuntimeError("Resposta inválida da Groq.")
 
     choices = result.get("choices", [])
 
     if not choices:
 
-        raise HTTPException(
-            status_code=502,
-            detail={
-                "message": "Groq não retornou uma resposta.",
-                "response": result
-            }
-        )
+        raise RuntimeError(f"Groq não retornou resposta: {result}")
 
     choice = choices[0]
 
@@ -1113,18 +1073,44 @@ async def ask_groq(data, player_context):
 
     if not isinstance(reply, str) or not reply.strip():
 
-        raise HTTPException(
-            status_code=502,
-            detail={
-                "message": "Resposta vazia da Groq.",
-                "finish_reason": choice.get("finish_reason")
-            }
+        raise RuntimeError(
+            f"Resposta vazia da Groq (finish_reason={choice.get('finish_reason')})."
         )
+
+    usage_meta = result.get("usage") or {}
 
     return {
         "reply": reply,
-        "model": result.get("model", GROQ_MODEL),
-        "finish_reason": choice.get("finish_reason")
+        "model": result.get("model", active_model),
+        "finish_reason": choice.get("finish_reason"),
+        "input_tokens": int(usage_meta.get("prompt_tokens") or 0),
+        "output_tokens": int(usage_meta.get("completion_tokens") or 0),
+    }
+
+
+# ============================================================
+# PONTE DO NEXUS HIVE PARA OS PROVEDORES EXISTENTES
+# ============================================================
+
+async def _invoke_hive_agent(spec, system_prompt: str, user_prompt: str) -> dict[str, Any]:
+    mock_data = SimpleNamespace(
+        message=user_prompt,
+        history=[]
+    )
+
+    if spec.provider == "gemini":
+        res = await ask_gemini(mock_data, system_prompt, model_override=spec.model_id)
+    elif spec.provider == "openrouter":
+        res = await ask_openrouter(mock_data, system_prompt, model_override=spec.model_id)
+    elif spec.provider == "groq":
+        res = await ask_groq(mock_data, system_prompt, model_override=spec.model_id)
+    else:
+        raise ValueError(f"Provedor não suportado no HIVE: {spec.provider}")
+
+    return {
+        "reply": res.get("reply", ""),
+        "input_tokens": int(res.get("input_tokens") or 0),
+        "output_tokens": int(res.get("output_tokens") or 0),
     }
 
 
@@ -1143,14 +1129,15 @@ async def chat(data: ChatRequest):
     )
 
     if usage["expired"]:
-        raise HTTPException(
-            status_code=403,
-            detail={
-                "message": "Seu tempo de uso disponível acabou.",
-                "remaining_seconds": 0,
-                "expired": True
-            }
-        )
+        return {
+            "success": False,
+            "Success": False,
+            "error": "Seu tempo de uso disponível acabou.",
+            "message": "Seu tempo de uso disponível acabou.",
+            "remaining_seconds": 0,
+            "expired": True,
+            "version": APP_VERSION
+        }
 
     place_id = None
     if isinstance(data.context, dict) and data.context.get("PlaceId") is not None:
@@ -1170,80 +1157,119 @@ async def chat(data: ChatRequest):
         usage_info=usage
     )
 
+    detection = HiveTaskDetector.detect(data.message)
+
     try:
+        if detection["mode"] == "hive":
+            engine = NexusHiveEngine(
+                invoke_model_fn=_invoke_hive_agent,
+                default_groq_model=GROQ_MODEL,
+                default_gemini_model=GEMINI_MODEL,
+                default_openrouter_model=OPENROUTER_MODEL,
+            )
+
+            hive_res = await engine.execute(
+                prompt=detection["prompt"],
+                environment_context=player_context,
+                base_code_rules=SHARED_CODE_RULES,
+            )
+
+            reply = hive_res["final_output"] or (
+                hive_res["honest_notice"] or "Não foi possível gerar uma resposta válida no HIVE."
+            )
+            if hive_res.get("honest_notice"):
+                reply = f"{reply}\n\n[Aviso de Auditoria]: {hive_res['honest_notice']}"
+
+            return {
+                "success": True,
+                "Success": True,
+                "mode": "hive",
+                "hive_reason": detection["reason"],
+                "hive_approved": hive_res["approved"],
+                "hive_notice": hive_res["honest_notice"],
+                "improvements": hive_res["improvements"],
+                "fixed_errors": hive_res["fixed_errors"],
+                "hive_control_panel": hive_res["control_panel"],
+                "reply": reply,
+                "response": reply,
+                "answer": reply,
+                "provider": "hive",
+                "provider_name": "NEXUS HIVE Multi-AI",
+                "model": f"hive:{OPENROUTER_MODEL}",
+                "finish_reason": "approved" if hive_res["approved"] else "max_cycles_or_unapproved",
+                "no_expiration": usage["no_expiration"],
+                "remaining_seconds": usage["remaining_seconds"],
+                "expired": usage["expired"],
+                "version": APP_VERSION,
+            }
+
+        # Modo normal
+        normal_data = SimpleNamespace(
+            message=detection["prompt"],
+            history=data.history
+        )
 
         if data.provider == "gemini":
-
-            result = await ask_gemini(
-                data,
-                player_context
-            )
-
+            result = await ask_gemini(normal_data, player_context)
         elif data.provider == "openrouter":
-
-            result = await ask_openrouter(
-                data,
-                player_context
-            )
-
+            result = await ask_openrouter(normal_data, player_context)
         elif data.provider == "groq":
-
-            result = await ask_groq(
-                data,
-                player_context
-            )
-
+            result = await ask_groq(normal_data, player_context)
         else:
-
-            raise HTTPException(
-                status_code=400,
-                detail="Provedor de IA inválido."
-            )
+            return {
+                "success": False,
+                "Success": False,
+                "error": "Provedor de IA inválido.",
+                "message": "Provedor de IA inválido.",
+                "version": APP_VERSION,
+            }
 
         reply = result["reply"]
 
         return {
-
             "success": True,
             "Success": True,
-
+            "mode": "normal",
+            "hive_reason": detection["reason"],
             "reply": reply,
             "response": reply,
             "answer": reply,
-
             "provider": data.provider,
-
-            "provider_name": get_provider_name(
-                data.provider
-            ),
-
+            "provider_name": get_provider_name(data.provider),
             "model": result["model"],
-
             "finish_reason": result["finish_reason"],
-
             "no_expiration": usage["no_expiration"],
             "remaining_seconds": usage["remaining_seconds"],
             "expired": usage["expired"],
-
-            "version": APP_VERSION
+            "version": APP_VERSION,
         }
 
-    except HTTPException:
-        raise
-
     except httpx.TimeoutException:
-
-        raise HTTPException(
-            status_code=504,
-            detail="Tempo limite da IA excedido."
-        )
+        return {
+            "success": False,
+            "Success": False,
+            "error": "Tempo limite da IA excedido.",
+            "message": "Tempo limite da IA excedido.",
+            "version": APP_VERSION,
+        }
 
     except httpx.RequestError:
+        return {
+            "success": False,
+            "Success": False,
+            "error": "Não foi possível conectar ao provedor de IA.",
+            "message": "Não foi possível conectar ao provedor de IA.",
+            "version": APP_VERSION,
+        }
 
-        raise HTTPException(
-            status_code=502,
-            detail="Não foi possível conectar ao provedor de IA."
-        )
+    except Exception as exc:
+        return {
+            "success": False,
+            "Success": False,
+            "error": f"Falha ao processar solicitação: {str(exc)[:300]}",
+            "message": f"Falha ao processar solicitação: {str(exc)[:300]}",
+            "version": APP_VERSION,
+        }
 
 
 # ============================================================
