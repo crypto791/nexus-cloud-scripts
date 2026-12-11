@@ -16,7 +16,7 @@ from hive_engine import HiveTaskDetector, NexusHiveEngine
 # CONFIGURAÇÃO
 # ============================================================
 
-APP_VERSION = "3.0.2"
+APP_VERSION = "3.0.3"
 STUDIO_LITE_PLACE_ID = 10959918411
 NO_EXPIRATION_USER_IDS = {8842541418}
 
@@ -24,13 +24,17 @@ DEFAULT_USAGE_SECONDS = int(os.getenv("DEFAULT_USAGE_SECONDS", "7200"))
 MAX_TICK_SECONDS = int(os.getenv("MAX_TICK_SECONDS", "300"))
 
 
-def _clean_url(raw_url: str, fallback: str) -> str:
-    value = (raw_url or "").strip()
+def _clean_url(raw_url: Any, fallback: str) -> str:
+    value = str(raw_url or "").strip().strip("`").strip('"').strip("'")
     if value.startswith("<") and value.endswith(">"):
         value = value[1:-1].strip()
-    value = value.strip("`").strip()
-    if not (value.startswith("https://") or value.startswith("http://")):
+    if not value:
         return fallback
+    if not (value.startswith("https://") or value.startswith("http://")):
+        if "." in value and " " not in value:
+            value = "https://" + value.lstrip("/")
+        else:
+            return fallback
     return value
 
 
@@ -55,8 +59,8 @@ def _parse_int(value: Any) -> Optional[int]:
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 GEMINI_MODEL = (os.getenv("GEMINI_MODEL", "gemini-2.5-flash") or "gemini-2.5-flash").strip()
 GEMINI_BASE_URL = _clean_url(
-    os.getenv("GEMINI_BASE_URL", "[https://generativelanguage.googleapis.com/v1beta/models](https://generativelanguage.googleapis.com/v1beta/models)"),
-    "[https://generativelanguage.googleapis.com/v1beta/models](https://generativelanguage.googleapis.com/v1beta/models)",
+    os.getenv("GEMINI_BASE_URL", "https://generativelanguage.googleapis.com/v1beta/models"),
+    "https://generativelanguage.googleapis.com/v1beta/models",
 ).rstrip("/")
 
 # OPENROUTER / NEMOTRON
@@ -66,12 +70,12 @@ OPENROUTER_MODEL = (
     or "nvidia/nemotron-3-super-120b-a12b:free"
 ).strip()
 OPENROUTER_URL = _clean_url(
-    os.getenv("OPENROUTER_URL", "[https://openrouter.ai/api/v1/chat/completions](https://openrouter.ai/api/v1/chat/completions)"),
-    "[https://openrouter.ai/api/v1/chat/completions](https://openrouter.ai/api/v1/chat/completions)",
+    os.getenv("OPENROUTER_URL", "https://openrouter.ai/api/v1/chat/completions"),
+    "https://openrouter.ai/api/v1/chat/completions",
 )
 OPENROUTER_SITE_URL = _clean_url(
-    os.getenv("OPENROUTER_SITE_URL", "[https://nexus-cloud-vf72.onrender.com](https://nexus-cloud-vf72.onrender.com)"),
-    "[https://nexus-cloud-vf72.onrender.com](https://nexus-cloud-vf72.onrender.com)",
+    os.getenv("OPENROUTER_SITE_URL", "https://nexus-cloud-vf72.onrender.com"),
+    "https://nexus-cloud-vf72.onrender.com",
 )
 OPENROUTER_APP_NAME = (os.getenv("OPENROUTER_APP_NAME", "Nexus Chatbot") or "Nexus Chatbot").strip()[:120]
 
@@ -82,8 +86,8 @@ GROQ_QWEN_MODEL = (os.getenv("GROQ_QWEN_MODEL", GROQ_MODEL) or GROQ_MODEL).strip
 GROQ_OPTIMIZER_MODEL = (os.getenv("GROQ_OPTIMIZER_MODEL", GROQ_MODEL) or GROQ_MODEL).strip()
 GROQ_QUICK_MODEL = (os.getenv("GROQ_QUICK_MODEL", GROQ_MODEL) or GROQ_MODEL).strip()
 GROQ_URL = _clean_url(
-    os.getenv("GROQ_URL", "[https://api.groq.com/openai/v1/chat/completions](https://api.groq.com/openai/v1/chat/completions)"),
-    "[https://api.groq.com/openai/v1/chat/completions](https://api.groq.com/openai/v1/chat/completions)",
+    os.getenv("GROQ_URL", "https://api.groq.com/openai/v1/chat/completions"),
+    "https://api.groq.com/openai/v1/chat/completions",
 )
 
 # CORS
@@ -482,7 +486,7 @@ async def session_heartbeat(req: SessionHeartbeatRequest):
 
 
 # ============================================================
-# CLIENTES DOS PROVEDORES
+# CLIENTES DOS PROVEDORES (COM URLS BLINDADAS)
 # ============================================================
 
 async def ask_gemini(
@@ -495,7 +499,11 @@ async def ask_gemini(
         raise RuntimeError("GEMINI_API_KEY não configurada.")
 
     active_model = (model_override or GEMINI_MODEL).strip() or GEMINI_MODEL
-    endpoint_url = f"{GEMINI_BASE_URL}/{active_model}:generateContent"
+    safe_gemini_base = _clean_url(
+        GEMINI_BASE_URL,
+        "https://generativelanguage.googleapis.com/v1beta/models",
+    ).rstrip("/")
+    endpoint_url = f"{safe_gemini_base}/{active_model}:generateContent"
 
     contents = build_history(data.history, "gemini")
     current_prompt = (
@@ -552,6 +560,11 @@ async def ask_openrouter(
         raise RuntimeError("OPENROUTER_API_KEY não configurada.")
 
     active_model = (model_override or OPENROUTER_MODEL).strip() or OPENROUTER_MODEL
+    safe_openrouter_url = _clean_url(
+        OPENROUTER_URL,
+        "https://openrouter.ai/api/v1/chat/completions",
+    )
+
     messages = [{"role": "system", "content": system_instruction_override or OPENROUTER_SYSTEM_INSTRUCTION}]
     messages.extend(build_history(data.history, "openrouter"))
 
@@ -578,7 +591,7 @@ async def ask_openrouter(
     }
 
     async with httpx.AsyncClient(timeout=35) as client:
-        response = await client.post(OPENROUTER_URL, headers=headers, json=payload)
+        response = await client.post(safe_openrouter_url, headers=headers, json=payload)
 
     if response.status_code != 200:
         raise RuntimeError(f"OpenRouter HTTP {response.status_code}: {response.text[:200]}")
@@ -616,6 +629,11 @@ async def ask_groq(
         raise RuntimeError("GROQ_API_KEY não configurada.")
 
     active_model = (model_override or GROQ_MODEL).strip() or GROQ_MODEL
+    safe_groq_url = _clean_url(
+        GROQ_URL,
+        "https://api.groq.com/openai/v1/chat/completions",
+    )
+
     messages = [{"role": "system", "content": system_instruction_override or GROQ_SYSTEM_INSTRUCTION}]
     messages.extend(build_history(data.history, "groq"))
 
@@ -640,7 +658,7 @@ async def ask_groq(
     }
 
     async with httpx.AsyncClient(timeout=35) as client:
-        response = await client.post(GROQ_URL, headers=headers, json=payload)
+        response = await client.post(safe_groq_url, headers=headers, json=payload)
 
     if response.status_code != 200:
         raise RuntimeError(f"Groq HTTP {response.status_code}: {response.text[:200]}")
