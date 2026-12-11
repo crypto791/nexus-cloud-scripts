@@ -4,17 +4,21 @@ import json
 import time
 import asyncio
 from urllib.parse import urlparse
-import httpx
-
-from types import SimpleNamespace
 from typing import Any, Optional, Literal
 
+import httpx
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
-APP_VERSION = "3.5.0"
+from hive_engine import (
+    HiveModelSpec,
+    HiveTaskDetector,
+    NexusHiveEngine,
+)
+
+APP_VERSION = "3.6.0"
 STUDIO_LITE_PLACE_ID = 10959918411
 NO_EXPIRATION_USER_IDS = {8842541418}
 
@@ -162,8 +166,8 @@ REGRAS GERAIS:
 - O código não pode ser citado na conversa fora do bloco <codigo>.
 
 REGRA DE SKIP E FOCO DO PEDIDO:
-- Se não houver erro para corrigir e o código/resposta atual já atender bem ao pedido sem necessidade de mexer, você PODE responder apenas SKIP (ou [SKIP]) para passar o código adiante sem alterações forçadas.
-- Quando o pedido for visual/estético ("bonito", "mais bonito", "embelezar", "visual", "design", "ui", "painel"), foque em embelezar o visual e não tente caçar "bugs" imaginários no que já funciona.
+- Se não houver erro para corrigir e o código/resposta atual já atender bem ao pedido sem necessidade de mexer, você PODE responder apenas SKIP para passar o código adiante sem alterações forçadas.
+- Quando o pedido for visual/estético ("bonito", "mais bonito", "embelezar", "visual", "design", "layout", "aparencia"), foque em embelezar o visual e não tente caçar "bugs" imaginários no que já funciona.
 
 EXCLUSÃO DE CÓDIGOS (QUANDO acao="injetar"):
 Quando acao="injetar", inclua: local NOME_DONO = script and script.Name or "MeuCodigo"
@@ -240,16 +244,11 @@ USAGE_MEMORY: dict[str, dict[str, Any]] = {}
 def _is_beautify_request(text: str) -> bool:
     return bool(
         re.search(
-            r"\b(bonit[oa]|mais bonit[oa]|embelez\w*|lind[oa]|est[eé]tic\w*|visual|design|layout|modern\w*|caprich\w*|polid\w*)\b",
+            r"\b(bonit[oa]|mais bonit[oa]|embelez\w*|lind[oa]|est[eé]tic\w*|visual|design|layout|modern\w*|caprich\w*|polid\w*|apar[eê]ncia)\b",
             text or "",
             re.I,
         )
     )
-
-
-def _is_skip_reply(reply_text: str) -> bool:
-    cleaned = (reply_text or "").strip().strip("`").strip()
-    return bool(re.match(r"^\[?\s*(SKIP|NO_CHANGE|SEM_ALTERACAO|SEM_ALTERAÇÃO|NADA_A_ALTERAR)\s*\]?$", cleaned, re.I))
 
 
 def extract_user_id(player: Any, context: Any, explicit_user_id: Optional[int] = None) -> Optional[int]:
@@ -480,14 +479,21 @@ async def session_heartbeat(req: SessionHeartbeatRequest):
     return {"success": True, **usage, "version": APP_VERSION}
 
 
-async def ask_gemini(data: Any, player_context: str, sys_override: Optional[str] = None) -> dict[str, Any]:
+async def ask_gemini(
+    message: str,
+    history: Any,
+    player_context: str,
+    sys_override: Optional[str] = None,
+    model_override: Optional[str] = None,
+) -> dict[str, Any]:
     if not GEMINI_API_KEY:
         raise RuntimeError("GEMINI_API_KEY não configurada.")
     safe_base = _clean_url(GEMINI_BASE_URL, OFFICIAL_GEMINI_BASE).rstrip("/")
-    endpoint = f"{safe_base}/{GEMINI_MODEL}:generateContent"
+    chosen_model = _clean_model(model_override, GEMINI_MODEL)
+    endpoint = f"{safe_base}/{chosen_model}:generateContent"
 
-    contents = build_history(data.history, "gemini")
-    prompt = f"INFORMAÇÕES DO AMBIENTE:\n{player_context}\n\nMENSAGEM ATUAL DO USUÁRIO:\n{data.message}" if player_context else data.message
+    contents = build_history(history, "gemini")
+    prompt = f"INFORMAÇÕES DO AMBIENTE:\n{player_context}\n\nMENSAGEM ATUAL DO USUÁRIO:\n{message}" if player_context else message
     contents.append({"role": "user", "parts": [{"text": prompt}]})
 
     payload = {
@@ -510,20 +516,35 @@ async def ask_gemini(data: Any, player_context: str, sys_override: Optional[str]
     reply = "\n".join(p.get("text", "") for p in parts if isinstance(p, dict) and p.get("text"))
     if not reply.strip():
         raise RuntimeError("Resposta vazia do Gemini.")
-    return {"reply": reply, "model": GEMINI_MODEL, "finish_reason": cands[0].get("finishReason")}
+
+    usage = result.get("usageMetadata") or {}
+    return {
+        "reply": reply,
+        "model": chosen_model,
+        "finish_reason": cands[0].get("finishReason"),
+        "input_tokens": int(usage.get("promptTokenCount") or 0),
+        "output_tokens": int(usage.get("candidatesTokenCount") or 0),
+    }
 
 
-async def ask_openrouter(data: Any, player_context: str, sys_override: Optional[str] = None) -> dict[str, Any]:
+async def ask_openrouter(
+    message: str,
+    history: Any,
+    player_context: str,
+    sys_override: Optional[str] = None,
+    model_override: Optional[str] = None,
+) -> dict[str, Any]:
     if not OPENROUTER_API_KEY:
         raise RuntimeError("OPENROUTER_API_KEY não configurada.")
     safe_url = _clean_url(OPENROUTER_URL, OFFICIAL_OPENROUTER_URL)
+    chosen_model = _clean_model(model_override, OPENROUTER_MODEL)
 
     messages = [{"role": "system", "content": sys_override or OPENROUTER_SYSTEM_INSTRUCTION}]
-    messages.extend(build_history(data.history, "openrouter"))
-    prompt = f"INFORMAÇÕES DO AMBIENTE:\n{player_context}\n\nMENSAGEM ATUAL DO USUÁRIO:\n{data.message}" if player_context else data.message
+    messages.extend(build_history(history, "openrouter"))
+    prompt = f"INFORMAÇÕES DO AMBIENTE:\n{player_context}\n\nMENSAGEM ATUAL DO USUÁRIO:\n{message}" if player_context else message
     messages.append({"role": "user", "content": prompt})
 
-    payload = {"model": OPENROUTER_MODEL, "messages": messages, "temperature": 0.7, "max_tokens": MAX_OUTPUT_TOKENS, "stream": False}
+    payload = {"model": chosen_model, "messages": messages, "temperature": 0.7, "max_tokens": MAX_OUTPUT_TOKENS, "stream": False}
     headers = {
         "Authorization": f"Bearer {OPENROUTER_API_KEY}",
         "Content-Type": "application/json",
@@ -544,20 +565,35 @@ async def ask_openrouter(data: Any, player_context: str, sys_override: Optional[
     reply = choices[0].get("message", {}).get("content", "")
     if not isinstance(reply, str) or not reply.strip():
         raise RuntimeError("Resposta vazia do OpenRouter.")
-    return {"reply": reply, "model": result.get("model", OPENROUTER_MODEL), "finish_reason": choices[0].get("finish_reason")}
+
+    usage = result.get("usage") or {}
+    return {
+        "reply": reply,
+        "model": result.get("model", chosen_model),
+        "finish_reason": choices[0].get("finish_reason"),
+        "input_tokens": int(usage.get("prompt_tokens") or 0),
+        "output_tokens": int(usage.get("completion_tokens") or 0),
+    }
 
 
-async def ask_groq(data: Any, player_context: str, sys_override: Optional[str] = None) -> dict[str, Any]:
+async def ask_groq(
+    message: str,
+    history: Any,
+    player_context: str,
+    sys_override: Optional[str] = None,
+    model_override: Optional[str] = None,
+) -> dict[str, Any]:
     if not GROQ_API_KEY:
         raise RuntimeError("GROQ_API_KEY não configurada.")
     safe_url = _clean_url(GROQ_URL, OFFICIAL_GROQ_URL)
+    chosen_model = _clean_model(model_override, GROQ_MODEL)
 
     messages = [{"role": "system", "content": sys_override or GROQ_SYSTEM_INSTRUCTION}]
-    messages.extend(build_history(data.history, "groq"))
-    prompt = f"INFORMAÇÕES DO AMBIENTE:\n{player_context}\n\nMENSAGEM ATUAL DO USUÁRIO:\n{data.message}" if player_context else data.message
+    messages.extend(build_history(history, "groq"))
+    prompt = f"INFORMAÇÕES DO AMBIENTE:\n{player_context}\n\nMENSAGEM ATUAL DO USUÁRIO:\n{message}" if player_context else message
     messages.append({"role": "user", "content": prompt})
 
-    payload = {"model": GROQ_MODEL, "messages": messages, "max_completion_tokens": MAX_OUTPUT_TOKENS, "temperature": 0.7, "stream": False}
+    payload = {"model": chosen_model, "messages": messages, "max_completion_tokens": MAX_OUTPUT_TOKENS, "temperature": 0.7, "stream": False}
     headers = {"Authorization": f"Bearer {GROQ_API_KEY}", "Content-Type": "application/json"}
 
     async with httpx.AsyncClient(timeout=35) as client:
@@ -573,93 +609,66 @@ async def ask_groq(data: Any, player_context: str, sys_override: Optional[str] =
     reply = choices[0].get("message", {}).get("content", "")
     if not isinstance(reply, str) or not reply.strip():
         raise RuntimeError("Resposta vazia da Groq.")
-    return {"reply": reply, "model": result.get("model", GROQ_MODEL), "finish_reason": choices[0].get("finish_reason")}
+
+    usage = result.get("usage") or {}
+    return {
+        "reply": reply,
+        "model": result.get("model", chosen_model),
+        "finish_reason": choices[0].get("finish_reason"),
+        "input_tokens": int(usage.get("prompt_tokens") or 0),
+        "output_tokens": int(usage.get("completion_tokens") or 0),
+    }
 
 
-async def _call_single_provider(provider: str, data: Any, player_context: str, sys_override: Optional[str] = None) -> dict[str, Any]:
+async def _call_single_provider(
+    provider: str,
+    message: str,
+    history: Any,
+    player_context: str,
+    sys_override: Optional[str] = None,
+    model_override: Optional[str] = None,
+) -> dict[str, Any]:
     if provider == "gemini":
-        return await ask_gemini(data, player_context, sys_override)
+        return await ask_gemini(message, history, player_context, sys_override, model_override)
     if provider == "openrouter":
-        return await ask_openrouter(data, player_context, sys_override)
+        return await ask_openrouter(message, history, player_context, sys_override, model_override)
     if provider == "groq":
-        return await ask_groq(data, player_context, sys_override)
+        return await ask_groq(message, history, player_context, sys_override, model_override)
     raise ValueError(f"Provedor inválido: {provider}")
 
 
-async def _run_relay_on_negative_feedback(
-    data: ChatRequest,
-    player_context: str,
-    available: list[str],
-    on_progress: Any = None,
-) -> tuple[str, dict[str, Any], list[dict[str, str]]]:
-    steps: list[dict[str, str]] = []
-    errors: list[str] = []
-    current_draft = ""
-    last_provider = available[0]
-    last_res: dict[str, Any] = {"reply": "", "model": "", "finish_reason": None}
-    beautify_mode = _is_beautify_request(data.message)
-    handoff_note = (
-        "Nota para a próxima IA: o jogador pediu para embelezar/deixar o painel mais bonito. "
-        "Foque no visual e não tente caçar erros onde não há; se já estiver ótimo, responda apenas SKIP."
-        if beautify_mode
-        else "Nota para a próxima IA: se não houver erro ou melhoria necessária, responda apenas SKIP para passar adiante."
+def _build_hive_engine(history: Any, player_context: str) -> NexusHiveEngine:
+    async def _invoke_agent(spec: HiveModelSpec, system_prompt: str, user_prompt: str) -> dict[str, Any]:
+        return await _call_single_provider(
+            provider=spec.provider,
+            message=user_prompt,
+            history=history,
+            player_context=player_context,
+            sys_override=system_prompt,
+            model_override=spec.model_id,
+        )
+
+    return NexusHiveEngine(
+        invoke_model_fn=_invoke_agent,
+        default_groq_model=GROQ_MODEL,
+        default_gemini_model=GEMINI_MODEL,
+        default_openrouter_model=OPENROUTER_MODEL,
     )
 
-    relay_order = [p for p in ("groq", "gemini", "openrouter") if p in available]
-    if not relay_order:
-        relay_order = available
 
-    for idx, prov in enumerate(relay_order):
-        prov_label = get_provider_name(prov)
-        step_msg = (
-            f"{prov_label} assumiu após crítica ({handoff_note})..."
-            if idx == 0
-            else f"{prov_label} entrou no revezamento ({handoff_note})..."
-        )
-        steps.append({"agent": prov_label, "status": "running", "message": step_msg})
-        if on_progress:
-            await on_progress({"agent": prov_label, "status": "running", "message": step_msg})
-
-        relay_prompt = (
-            f"Mensagem do jogador: '{data.message}'.\n"
-            f"{handoff_note}\n"
-            f"Código/resposta atual:\n{current_draft or '(veja o histórico anterior)'}\n\n"
-            "Se não precisar alterar nada (sem erros ou já bonito o bastante), responda exatamente: SKIP.\n"
-            "Caso contrário, devolva a versão atualizada completa seguindo as regras."
-        )
-        relay_data = SimpleNamespace(message=relay_prompt, history=data.history)
-
-        try:
-            res = await _call_single_provider(prov, relay_data, player_context)
-            candidate_reply = (res.get("reply") or "").strip()
-
-            if _is_skip_reply(candidate_reply) and current_draft.strip():
-                skip_msg = f"{prov_label} deu SKIP (nada a alterar), mantendo a versão atual e passando adiante."
-                steps.append({"agent": prov_label, "status": "skipped", "message": skip_msg})
-                if on_progress:
-                    await on_progress({"agent": prov_label, "status": "skipped", "message": skip_msg})
-                continue
-
-            if not _is_skip_reply(candidate_reply):
-                current_draft = candidate_reply
-                last_provider = prov
-                last_res = res
-                done_msg = f"{prov_label} enviou sua versão."
-                steps.append({"agent": prov_label, "status": "done", "message": done_msg})
-                if on_progress:
-                    await on_progress({"agent": prov_label, "status": "done", "message": done_msg})
-        except Exception as exc:
-            err_txt = f"{prov}: {type(exc).__name__}: {str(exc)[:180]}"
-            errors.append(err_txt)
-            fail_msg = f"{prov_label} falhou ({str(exc)[:100]}), passando a vez na fila..."
-            steps.append({"agent": prov_label, "status": "error", "message": fail_msg})
-            if on_progress:
-                await on_progress({"agent": prov_label, "status": "error", "message": fail_msg})
-
-    if not current_draft.strip():
-        raise RuntimeError(" | ".join(errors) if errors else "Nenhuma IA conseguiu responder.")
-
-    return last_provider, last_res, steps
+def _extract_hive_steps(hive_result: dict[str, Any]) -> list[dict[str, str]]:
+    steps: list[dict[str, str]] = []
+    panel = hive_result.get("control_panel") if isinstance(hive_result, dict) else None
+    activity = panel.get("activity") if isinstance(panel, dict) else None
+    if isinstance(activity, list):
+        for item in activity:
+            if isinstance(item, dict) and item.get("status") not in ("idle", None):
+                steps.append({
+                    "agent": str(item.get("display_name") or item.get("agent_key") or "Agente"),
+                    "status": str(item.get("status")),
+                    "message": f"{item.get('current_task') or item.get('status')}",
+                })
+    return steps
 
 
 async def _run_chat_pipeline(data: ChatRequest, on_progress: Any = None) -> dict[str, Any]:
@@ -702,121 +711,92 @@ async def _run_chat_pipeline(data: ChatRequest, on_progress: Any = None) -> dict
         }
 
     beautify_mode = _is_beautify_request(data.message)
-    effective_message = (
-        f"{data.message}\n\n[Nota: o jogador pediu para embelezar/deixar o painel mais bonito. "
-        "Foque no visual e não tente caçar erros onde não há; se não houver erro ou ajuste visual necessário, responda SKIP.]"
-        if beautify_mode
-        else data.message
-    )
+    detection = HiveTaskDetector.detect(data.message)
+    use_hive = bool(data.feedback_negative) or beautify_mode or (detection.get("mode") == "hive")
+
+    effective_prompt = str(detection.get("prompt") or data.message)
+    if beautify_mode:
+        effective_prompt = (
+            f"{effective_prompt}\n\n"
+            "[Nota: o jogador pediu para embelezar/deixar o painel mais bonito. "
+            "Foque no visual e não tente caçar erros onde não há; se já estiver bom ou sem ajustes necessários, responda SKIP.]"
+        )
+    elif bool(data.feedback_negative):
+        effective_prompt = (
+            f"{effective_prompt}\n\n"
+            "[Nota: o jogador indicou que o código anterior ficou ruim ou com problema. "
+            "Revise e melhore o que for preciso; se não houver erro ou melhoria necessária, responda SKIP.]"
+        )
 
     try:
-        if bool(data.feedback_negative):
-            used_prov, res, steps = await _run_relay_on_negative_feedback(
-                data, player_context, available, on_progress=on_progress
+        if use_hive:
+            engine = _build_hive_engine(data.history, player_context)
+            hive_res = await engine.execute(
+                prompt=effective_prompt,
+                environment_context=player_context,
+                base_code_rules=SHARED_CODE_RULES,
+                is_studio_lite=is_studio_lite,
+                on_progress=on_progress,
             )
-            reply = res["reply"]
+            final_reply = str(hive_res.get("final_output") or "").strip()
+            if not final_reply:
+                notice = str(hive_res.get("honest_notice") or "Nenhum agente do Hive conseguiu responder.")
+                raise RuntimeError(notice)
+
+            steps = _extract_hive_steps(hive_res)
             return {
                 "success": True,
                 "Success": True,
-                "mode": "relay",
+                "mode": "hive_beautify" if beautify_mode else ("hive_relay" if data.feedback_negative else "hive"),
                 "hive_steps": steps,
-                "reply": reply,
-                "response": reply,
-                "answer": reply,
-                "provider": used_prov,
-                "provider_name": f"{get_provider_name(used_prov)} (Revezamento)",
-                "model": res["model"],
+                "hive_panel": hive_res.get("control_panel"),
+                "reply": final_reply,
+                "response": final_reply,
+                "answer": final_reply,
+                "provider": "hive",
+                "provider_name": "NEXUS HIVE (5 Agentes)",
+                "model": "multi-agent",
                 "no_expiration": usage["no_expiration"],
                 "remaining_seconds": usage["remaining_seconds"],
                 "expired": usage["expired"],
                 "version": APP_VERSION,
             }
 
+        # Fluxo direto para conversas/saudações simples
         candidates: list[str] = []
         for p in (data.provider, DEFAULT_PROVIDER, "groq", "gemini", "openrouter"):
             if p and p in available and p not in candidates:
                 candidates.append(p)
 
         errors: list[str] = []
-        current_reply = ""
-        last_prov = candidates[0]
-        last_res: dict[str, Any] = {"reply": "", "model": "", "finish_reason": None}
-        steps: list[dict[str, str]] = []
-
-        for idx, prov in enumerate(candidates):
+        for prov in candidates:
             prov_name = get_provider_name(prov)
-            handoff_text = (
-                "o jogador pediu para embelezar/deixar o painel mais bonito"
-                if beautify_mode
-                else "revisão/execução"
-            )
-            step_msg = (
-                f"{prov_name} respondendo ({handoff_text})..."
-                if idx == 0
-                else f"{prov_name} recebeu ({handoff_text}) — pode dar SKIP se não houver erro ou ajuste..."
-            )
             if on_progress:
-                await on_progress({"agent": prov_name, "status": "running", "message": step_msg})
-
-            step_msg_content = (
-                effective_message
-                if idx == 0
-                else (
-                    f"Pedido original: {data.message}\n"
-                    f"Nota: {handoff_text}.\n"
-                    f"Versão atual:\n{current_reply}\n\n"
-                    "Se não houver erro e já estiver bom/bonito o bastante, responda apenas SKIP. "
-                    "Se for embelezar ou melhorar sem quebrar nada, envie a versão completa."
-                )
-            )
-            step_data = SimpleNamespace(message=step_msg_content, history=data.history)
-
+                await on_progress({"agent": prov_name, "status": "running", "message": f"{prov_name} respondendo..."})
             try:
-                res = await _call_single_provider(prov, step_data, player_context)
-                cand_text = (res.get("reply") or "").strip()
-
-                if idx > 0 and _is_skip_reply(cand_text) and current_reply.strip():
-                    skip_info = f"{prov_name} deu SKIP (sem erros/alterações necessárias), mantendo a versão atual."
-                    steps.append({"agent": prov_name, "status": "skipped", "message": skip_info})
-                    if on_progress:
-                        await on_progress({"agent": prov_name, "status": "skipped", "message": skip_info})
-                    continue
-
-                if cand_text and not _is_skip_reply(cand_text):
-                    current_reply = cand_text
-                    last_prov = prov
-                    last_res = res
-                    done_info = f"{prov_name} concluiu ({handoff_text})."
-                    steps.append({"agent": prov_name, "status": "done", "message": done_info})
-                    if on_progress:
-                        await on_progress({"agent": prov_name, "status": "done", "message": done_info})
-
-                    # Em pedidos normais diretos (não estéticos), a primeira IA que responde já entrega direto
-                    if not beautify_mode:
-                        break
+                res = await _call_single_provider(prov, effective_prompt, data.history, player_context)
+                reply = res["reply"]
+                return {
+                    "success": True,
+                    "Success": True,
+                    "mode": "normal",
+                    "hive_steps": [{"agent": prov_name, "status": "done", "message": f"{prov_name} respondeu."}],
+                    "reply": reply,
+                    "response": reply,
+                    "answer": reply,
+                    "provider": prov,
+                    "provider_name": prov_name,
+                    "model": res["model"],
+                    "finish_reason": res.get("finish_reason"),
+                    "no_expiration": usage["no_expiration"],
+                    "remaining_seconds": usage["remaining_seconds"],
+                    "expired": usage["expired"],
+                    "version": APP_VERSION,
+                }
             except Exception as exc:
                 errors.append(f"{prov}: {type(exc).__name__}: {str(exc)[:180]}")
 
-        if not current_reply.strip():
-            raise RuntimeError(" | ".join(errors) if errors else "Nenhuma IA conseguiu responder.")
-
-        return {
-            "success": True,
-            "Success": True,
-            "mode": "beautify_chain" if beautify_mode else "normal",
-            "hive_steps": steps or [{"agent": get_provider_name(last_prov), "status": "done", "message": "Concluído."}],
-            "reply": current_reply,
-            "response": current_reply,
-            "answer": current_reply,
-            "provider": last_prov,
-            "provider_name": get_provider_name(last_prov),
-            "model": last_res.get("model", ""),
-            "finish_reason": last_res.get("finish_reason"),
-            "no_expiration": usage["no_expiration"],
-            "remaining_seconds": usage["remaining_seconds"],
-            "expired": usage["expired"],
-            "version": APP_VERSION,
-        }
+        raise RuntimeError(" | ".join(errors))
 
     except Exception as exc:
         err_detail = str(exc)[:300]
