@@ -71,9 +71,9 @@ def _parse_int(value: Any) -> Optional[int]:
     return None
 
 
-OFFICIAL_GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
-OFFICIAL_OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
-OFFICIAL_GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
+OFFICIAL_GEMINI_BASE = "[https://generativelanguage.googleapis.com/v1beta/models](https://generativelanguage.googleapis.com/v1beta/models)"
+OFFICIAL_OPENROUTER_URL = "[https://openrouter.ai/api/v1/chat/completions](https://openrouter.ai/api/v1/chat/completions)"
+OFFICIAL_GROQ_URL = "[https://api.groq.com/openai/v1/chat/completions](https://api.groq.com/openai/v1/chat/completions)"
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 GEMINI_MODEL = _clean_model(os.getenv("GEMINI_MODEL", "gemini-2.5-flash"), "gemini-2.5-flash")
@@ -86,8 +86,8 @@ OPENROUTER_MODEL = _clean_model(
 )
 OPENROUTER_URL = _clean_url(os.getenv("OPENROUTER_URL", OFFICIAL_OPENROUTER_URL), OFFICIAL_OPENROUTER_URL)
 OPENROUTER_SITE_URL = _clean_url(
-    os.getenv("OPENROUTER_SITE_URL", "https://nexus-cloud-vf72.onrender.com"),
-    "https://nexus-cloud-vf72.onrender.com",
+    os.getenv("OPENROUTER_SITE_URL", "[https://nexus-cloud-vf72.onrender.com](https://nexus-cloud-vf72.onrender.com)"),
+    "[https://nexus-cloud-vf72.onrender.com](https://nexus-cloud-vf72.onrender.com)",
 )
 OPENROUTER_APP_NAME = (os.getenv("OPENROUTER_APP_NAME", "Nexus Chatbot") or "Nexus Chatbot").strip()[:120]
 
@@ -166,7 +166,8 @@ REGRAS GERAIS:
 - O código não pode ser citado na conversa fora do bloco <codigo>.
 
 REGRA DE SKIP E FOCO DO PEDIDO:
-- Se não houver erro para corrigir e o código/resposta atual já atender bem ao pedido sem necessidade de mexer, você PODE responder apenas SKIP para passar o código adiante sem alterações forçadas.
+- Apenas agentes intermediários de refinamento/revisão podem responder SKIP quando não houver alteração necessária; o código já gerado deve seguir intacto no estado atual.
+- Qwen (criador principal) e NVIDIA (auditoria final) NUNCA devem responder apenas SKIP.
 - Quando o pedido for visual/estético ("bonito", "mais bonito", "embelezar", "visual", "design", "layout", "aparencia"), foque em embelezar o visual e não tente caçar "bugs" imaginários no que já funciona.
 
 EXCLUSÃO DE CÓDIGOS (QUANDO acao="injetar"):
@@ -719,13 +720,13 @@ async def _run_chat_pipeline(data: ChatRequest, on_progress: Any = None) -> dict
         effective_prompt = (
             f"{effective_prompt}\n\n"
             "[Nota: o jogador pediu para embelezar/deixar o painel mais bonito. "
-            "Foque no visual e não tente caçar erros onde não há; se já estiver bom ou sem ajustes necessários, responda SKIP.]"
+            "Foque no visual e não tente caçar erros onde não há; se já estiver bom ou sem ajustes necessários, os agentes intermediários podem responder SKIP mantendo o código atual.]"
         )
     elif bool(data.feedback_negative):
         effective_prompt = (
             f"{effective_prompt}\n\n"
             "[Nota: o jogador indicou que o código anterior ficou ruim ou com problema. "
-            "Revise e melhore o que for preciso; se não houver erro ou melhoria necessária, responda SKIP.]"
+            "Revise e melhore o que for preciso; se não houver alteração necessária, os agentes intermediários podem responder SKIP mantendo o código atual.]"
         )
 
     try:
