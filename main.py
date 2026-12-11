@@ -2,6 +2,7 @@ import os
 import json
 import time
 import asyncio
+from urllib.parse import urlparse
 import httpx
 
 from types import SimpleNamespace
@@ -18,7 +19,7 @@ from hive_engine import HiveTaskDetector, NexusHiveEngine
 # CONFIGURAÇÃO
 # ============================================================
 
-APP_VERSION = "3.1.0"
+APP_VERSION = "3.1.1"
 STUDIO_LITE_PLACE_ID = 10959918411
 NO_EXPIRATION_USER_IDS = {8842541418}
 
@@ -30,14 +31,28 @@ def _clean_url(raw_url: Any, fallback: str) -> str:
     value = str(raw_url or "").strip().strip("`").strip('"').strip("'")
     if value.startswith("<") and value.endswith(">"):
         value = value[1:-1].strip()
-    if not value:
+    if not value or any(ch.isspace() for ch in value):
         return fallback
+
     if not (value.startswith("https://") or value.startswith("http://")):
-        if "." in value and " " not in value:
+        if "." in value:
             value = "https://" + value.lstrip("/")
         else:
             return fallback
+
+    parsed = urlparse(value)
+    host = (parsed.hostname or "").strip().lower()
+    if not host or "." not in host:
+        return fallback
+
     return value
+
+
+def _clean_model(raw_model: Any, fallback: str) -> str:
+    m = str(raw_model or "").strip().strip("`").strip('"').strip("'")
+    if not m or any(ch.isspace() for ch in m) or m.lower() in ("none", "null", "undefined", "default"):
+        return fallback
+    return m
 
 
 def _parse_int(value: Any) -> Optional[int]:
@@ -57,24 +72,22 @@ def _parse_int(value: Any) -> Optional[int]:
     return None
 
 
+OFFICIAL_GEMINI_BASE = "[https://generativelanguage.googleapis.com/v1beta/models](https://generativelanguage.googleapis.com/v1beta/models)"
+OFFICIAL_OPENROUTER_URL = "[https://openrouter.ai/api/v1/chat/completions](https://openrouter.ai/api/v1/chat/completions)"
+OFFICIAL_GROQ_URL = "[https://api.groq.com/openai/v1/chat/completions](https://api.groq.com/openai/v1/chat/completions)"
+
 # GEMINI
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
-GEMINI_MODEL = (os.getenv("GEMINI_MODEL", "gemini-2.5-flash") or "gemini-2.5-flash").strip()
-GEMINI_BASE_URL = _clean_url(
-    os.getenv("GEMINI_BASE_URL", "[https://generativelanguage.googleapis.com/v1beta/models](https://generativelanguage.googleapis.com/v1beta/models)"),
-    "[https://generativelanguage.googleapis.com/v1beta/models](https://generativelanguage.googleapis.com/v1beta/models)",
-).rstrip("/")
+GEMINI_MODEL = _clean_model(os.getenv("GEMINI_MODEL", "gemini-2.5-flash"), "gemini-2.5-flash")
+GEMINI_BASE_URL = _clean_url(os.getenv("GEMINI_BASE_URL", OFFICIAL_GEMINI_BASE), OFFICIAL_GEMINI_BASE).rstrip("/")
 
 # OPENROUTER / NEMOTRON
 OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY", "").strip()
-OPENROUTER_MODEL = (
-    os.getenv("OPENROUTER_MODEL", "nvidia/nemotron-3-super-120b-a12b:free")
-    or "nvidia/nemotron-3-super-120b-a12b:free"
-).strip()
-OPENROUTER_URL = _clean_url(
-    os.getenv("OPENROUTER_URL", "[https://openrouter.ai/api/v1/chat/completions](https://openrouter.ai/api/v1/chat/completions)"),
-    "[https://openrouter.ai/api/v1/chat/completions](https://openrouter.ai/api/v1/chat/completions)",
+OPENROUTER_MODEL = _clean_model(
+    os.getenv("OPENROUTER_MODEL", "nvidia/nemotron-3-super-120b-a12b:free"),
+    "nvidia/nemotron-3-super-120b-a12b:free",
 )
+OPENROUTER_URL = _clean_url(os.getenv("OPENROUTER_URL", OFFICIAL_OPENROUTER_URL), OFFICIAL_OPENROUTER_URL)
 OPENROUTER_SITE_URL = _clean_url(
     os.getenv("OPENROUTER_SITE_URL", "[https://nexus-cloud-vf72.onrender.com](https://nexus-cloud-vf72.onrender.com)"),
     "[https://nexus-cloud-vf72.onrender.com](https://nexus-cloud-vf72.onrender.com)",
@@ -83,14 +96,11 @@ OPENROUTER_APP_NAME = (os.getenv("OPENROUTER_APP_NAME", "Nexus Chatbot") or "Nex
 
 # GROQ
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
-GROQ_MODEL = (os.getenv("GROQ_MODEL", "openai/gpt-oss-120b") or "openai/gpt-oss-120b").strip()
-GROQ_QWEN_MODEL = (os.getenv("GROQ_QWEN_MODEL", GROQ_MODEL) or GROQ_MODEL).strip()
-GROQ_OPTIMIZER_MODEL = (os.getenv("GROQ_OPTIMIZER_MODEL", GROQ_MODEL) or GROQ_MODEL).strip()
-GROQ_QUICK_MODEL = (os.getenv("GROQ_QUICK_MODEL", GROQ_MODEL) or GROQ_MODEL).strip()
-GROQ_URL = _clean_url(
-    os.getenv("GROQ_URL", "[https://api.groq.com/openai/v1/chat/completions](https://api.groq.com/openai/v1/chat/completions)"),
-    "[https://api.groq.com/openai/v1/chat/completions](https://api.groq.com/openai/v1/chat/completions)",
-)
+GROQ_MODEL = _clean_model(os.getenv("GROQ_MODEL", "openai/gpt-oss-120b"), "openai/gpt-oss-120b")
+GROQ_QWEN_MODEL = _clean_model(os.getenv("GROQ_QWEN_MODEL", GROQ_MODEL), GROQ_MODEL)
+GROQ_OPTIMIZER_MODEL = _clean_model(os.getenv("GROQ_OPTIMIZER_MODEL", GROQ_MODEL), GROQ_MODEL)
+GROQ_QUICK_MODEL = _clean_model(os.getenv("GROQ_QUICK_MODEL", GROQ_MODEL), GROQ_MODEL)
+GROQ_URL = _clean_url(os.getenv("GROQ_URL", OFFICIAL_GROQ_URL), OFFICIAL_GROQ_URL)
 
 # CORS
 _RAW_ALLOWED_ORIGINS = (os.getenv("ALLOWED_ORIGINS", "*") or "*").strip()
@@ -488,7 +498,7 @@ async def session_heartbeat(req: SessionHeartbeatRequest):
 
 
 # ============================================================
-# CLIENTES DOS PROVEDORES (COM URLS BLINDADAS)
+# CLIENTES DOS PROVEDORES (COM URLS E MODELOS BLINDADOS)
 # ============================================================
 
 async def ask_gemini(
@@ -500,11 +510,8 @@ async def ask_gemini(
     if not GEMINI_API_KEY:
         raise RuntimeError("GEMINI_API_KEY não configurada.")
 
-    active_model = (model_override or GEMINI_MODEL).strip() or GEMINI_MODEL
-    safe_gemini_base = _clean_url(
-        GEMINI_BASE_URL,
-        "[https://generativelanguage.googleapis.com/v1beta/models](https://generativelanguage.googleapis.com/v1beta/models)",
-    ).rstrip("/")
+    active_model = _clean_model(model_override or GEMINI_MODEL, GEMINI_MODEL)
+    safe_gemini_base = _clean_url(GEMINI_BASE_URL, OFFICIAL_GEMINI_BASE).rstrip("/")
     endpoint_url = f"{safe_gemini_base}/{active_model}:generateContent"
 
     contents = build_history(data.history, "gemini")
@@ -561,11 +568,8 @@ async def ask_openrouter(
     if not OPENROUTER_API_KEY:
         raise RuntimeError("OPENROUTER_API_KEY não configurada.")
 
-    active_model = (model_override or OPENROUTER_MODEL).strip() or OPENROUTER_MODEL
-    safe_openrouter_url = _clean_url(
-        OPENROUTER_URL,
-        "[https://openrouter.ai/api/v1/chat/completions](https://openrouter.ai/api/v1/chat/completions)",
-    )
+    active_model = _clean_model(model_override or OPENROUTER_MODEL, OPENROUTER_MODEL)
+    safe_openrouter_url = _clean_url(OPENROUTER_URL, OFFICIAL_OPENROUTER_URL)
 
     messages = [{"role": "system", "content": system_instruction_override or OPENROUTER_SYSTEM_INSTRUCTION}]
     messages.extend(build_history(data.history, "openrouter"))
@@ -630,11 +634,8 @@ async def ask_groq(
     if not GROQ_API_KEY:
         raise RuntimeError("GROQ_API_KEY não configurada.")
 
-    active_model = (model_override or GROQ_MODEL).strip() or GROQ_MODEL
-    safe_groq_url = _clean_url(
-        GROQ_URL,
-        "[https://api.groq.com/openai/v1/chat/completions](https://api.groq.com/openai/v1/chat/completions)",
-    )
+    active_model = _clean_model(model_override or GROQ_MODEL, GROQ_MODEL)
+    safe_groq_url = _clean_url(GROQ_URL, OFFICIAL_GROQ_URL)
 
     messages = [{"role": "system", "content": system_instruction_override or GROQ_SYSTEM_INSTRUCTION}]
     messages.extend(build_history(data.history, "groq"))
@@ -726,7 +727,6 @@ async def _call_with_provider_fallback(preferred: Optional[str], data: Any, play
 async def _invoke_hive_agent(spec: Any, system_prompt: str, user_prompt: str) -> dict[str, Any]:
     mock_data = SimpleNamespace(message=user_prompt[:MAX_MESSAGE_LENGTH], history=[])
 
-    # Ordem de tentativa para o agente executar de fato em conjunto
     chain_order: list[str] = [spec.provider]
     for fallback_p in ("groq", "gemini", "openrouter"):
         if fallback_p not in chain_order:
@@ -736,11 +736,26 @@ async def _invoke_hive_agent(spec: Any, system_prompt: str, user_prompt: str) ->
     for prov in chain_order:
         try:
             if prov == "gemini" and GEMINI_API_KEY:
-                res = await ask_gemini(mock_data, player_context="", model_override=spec.model_id if prov == "gemini" else GEMINI_MODEL, system_instruction_override=system_prompt)
+                res = await ask_gemini(
+                    mock_data,
+                    player_context="",
+                    model_override=_clean_model(spec.model_id, GEMINI_MODEL) if prov == "gemini" else GEMINI_MODEL,
+                    system_instruction_override=system_prompt,
+                )
             elif prov == "openrouter" and OPENROUTER_API_KEY:
-                res = await ask_openrouter(mock_data, player_context="", model_override=spec.model_id if prov == "openrouter" else OPENROUTER_MODEL, system_instruction_override=system_prompt)
+                res = await ask_openrouter(
+                    mock_data,
+                    player_context="",
+                    model_override=_clean_model(spec.model_id, OPENROUTER_MODEL) if prov == "openrouter" else OPENROUTER_MODEL,
+                    system_instruction_override=system_prompt,
+                )
             elif prov == "groq" and GROQ_API_KEY:
-                res = await ask_groq(mock_data, player_context="", model_override=spec.model_id if prov == "groq" else GROQ_MODEL, system_instruction_override=system_prompt)
+                res = await ask_groq(
+                    mock_data,
+                    player_context="",
+                    model_override=_clean_model(spec.model_id, GROQ_MODEL) if prov == "groq" else GROQ_MODEL,
+                    system_instruction_override=system_prompt,
+                )
             else:
                 continue
 
