@@ -12,6 +12,19 @@ AgentRoleKey = Literal["coder", "optimizer", "quick_fixer", "analyst", "auditor"
 AgentActivityStatus = Literal["idle", "running", "waiting", "done", "error", "skipped"]
 
 
+def _is_skip_text(text: Optional[str]) -> bool:
+    if not text:
+        return False
+    cleaned = text.strip().strip("`").strip()
+    return bool(
+        re.match(
+            r"^\[?\s*(SKIP\vert{}NO_CHANGE\vert{}SEM_ALTERACAO\vert{}SEM_ALTERAÇÃO\vert{}NADA_A_ALTERAR)\s*\]?$",
+            cleaned,
+            re.I,
+        )
+    )
+
+
 @dataclass
 class HiveModelSpec:
     agent_key: AgentRoleKey
@@ -424,6 +437,7 @@ class NexusHiveEngine:
         on_progress: Optional[ProgressCallback] = None,
         next_label: Optional[str] = None,
         required: bool = False,
+        allow_skip: bool = False,
     ) -> Optional[str]:
         spec = self.agents[key]
         async with self._sequence_lock:
@@ -454,6 +468,17 @@ class NexusHiveEngine:
                 reply_text = str(res.get("reply") or "").strip()
                 if not reply_text:
                     raise RuntimeError("Resposta vazia retornada pelo modelo.")
+
+                if allow_skip and _is_skip_text(reply_text):
+                    self._set_status(key, "skipped", "SKIP (sem alterações necessárias)")
+                    skip_msg = (
+                        f"{spec.display_name} deu SKIP, passando para o próximo da fila ({next_label})..."
+                        if next_label
+                        else f"{spec.display_name} deu SKIP (sem alterações necessárias)."
+                    )
+                    await self._emit(on_progress, spec.display_name, skip_msg, "skipped")
+                    return None
+
                 self._set_status(key, "done", task_label)
                 dest_msg = (
                     f"{spec.display_name} terminou, indo para o próximo da fila ({next_label})..."
@@ -632,7 +657,8 @@ class NexusHiveEngine:
             opt_sys = (
                 f"Você é {self.agents['optimizer'].display_name} ({', '.join(self.agents['optimizer'].roles)}) no NEXUS HIVE.\n"
                 "Receba a saída da etapa anterior, melhore a clareza, eficiência e qualidade, "
-                "e devolva a versão refinada completa (mantendo blocos <codigo> íntegros se houver).\n\n"
+                "e devolva a versão refinada completa (mantendo blocos <codigo> íntegros se houver).\n"
+                "Se já estiver ótimo ou sem ajustes necessários, responda apenas SKIP.\n\n"
                 + base_code_rules
             )
             opt_usr = (
@@ -649,6 +675,7 @@ class NexusHiveEngine:
                 on_progress=on_progress,
                 next_label="GPT OSS 20B",
                 required=False,
+                allow_skip=True,
             )
             if opt_out:
                 current_output = opt_out
@@ -668,7 +695,7 @@ class NexusHiveEngine:
             qfix_sys = (
                 f"Você é {self.agents['quick_fixer'].display_name} ({', '.join(self.agents['quick_fixer'].roles)}) no NEXUS HIVE.\n"
                 "Revise a saída anterior em busca de falhas, detalhes esquecidos ou inconsistências, "
-                "e devolva a versão revisada completa.\n\n"
+                "e devolva a versão revisada completa. Se não houver nada a alterar, responda apenas SKIP.\n\n"
                 + base_code_rules
             )
             qfix_usr = (
@@ -685,6 +712,7 @@ class NexusHiveEngine:
                 on_progress=on_progress,
                 next_label="Google Gemini",
                 required=False,
+                allow_skip=True,
             )
             if qfix_out:
                 current_output = qfix_out
@@ -703,7 +731,8 @@ class NexusHiveEngine:
             analyst_sys = (
                 f"Você é {self.agents['analyst'].display_name} ({', '.join(self.agents['analyst'].roles)}) no NEXUS HIVE.\n"
                 "Analise criticamente a saída construída até aqui junto com o GPT e o Qwen, "
-                "aplique melhorias concretas e devolva a versão consolidada completa.\n\n"
+                "aplique melhorias concretas e devolva a versão consolidada completa. "
+                "Se não houver melhorias necessárias, responda apenas SKIP.\n\n"
                 + base_code_rules
             )
             analyst_usr = (
@@ -720,6 +749,7 @@ class NexusHiveEngine:
                 on_progress=on_progress,
                 next_label="NVIDIA Nemotron",
                 required=False,
+                allow_skip=True,
             )
             if analyst_out:
                 current_output = analyst_out
