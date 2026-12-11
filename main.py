@@ -16,61 +16,40 @@ from hive_engine import HiveTaskDetector, NexusHiveEngine
 # CONFIGURAÇÃO
 # ============================================================
 
-APP_VERSION = "2.9.0"
+APP_VERSION = "3.0.0"
 STUDIO_LITE_PLACE_ID = 10959918411
 NO_EXPIRATION_USER_IDS = {8842541418}
 
-# Tempo inicial de uso em segundos para contas comuns (ex.: 86400 = 24h de jogo)
+# Tempo inicial de uso em segundos para contas comuns (apenas em memória; reinicia com o servidor)
 DEFAULT_USAGE_SECONDS = int(os.getenv("DEFAULT_USAGE_SECONDS", "7200"))
 # Limite máximo descontado por heartbeat para evitar saltos indevidos
 MAX_TICK_SECONDS = int(os.getenv("MAX_TICK_SECONDS", "300"))
-# Caminho do arquivo persistente de sessões/uso
-USAGE_STORE_FILE = os.getenv("USAGE_STORE_FILE", "nexus_usage_store.json")
 
-# GEMINI
+# GEMINI (API KEY EXCLUSIVA)
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
 
-GEMINI_MODEL = os.getenv(
-    "GEMINI_MODEL",
-    "gemini-3.5-flash-lite"
-)
-
-GEMINI_URL = (
-    "https://generativelanguage.googleapis.com/v1beta/models/"
-    + GEMINI_MODEL
-    + ":generateContent"
-)
-
-# OPENROUTER
+# OPENROUTER / NEMOTRON (API KEY EXCLUSIVA)
 OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY", "")
+OPENROUTER_MODEL = os.getenv("OPENROUTER_MODEL", "nvidia/nemotron-3-ultra-550b-a55b:free")
+OPENROUTER_URL = "[https://openrouter.ai/api/v1/chat/completions](https://openrouter.ai/api/v1/chat/completions)"
+OPENROUTER_SITE_URL = os.getenv("OPENROUTER_SITE_URL", "[https://nexus-cloud-vf72.onrender.com](https://nexus-cloud-vf72.onrender.com)")
+OPENROUTER_APP_NAME = os.getenv("OPENROUTER_APP_NAME", "Nexus Chatbot")
 
-OPENROUTER_MODEL = os.getenv(
-    "OPENROUTER_MODEL",
-    "nvidia/nemotron-3-ultra-550b-a55b:free"
-)
-
-OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
-
-OPENROUTER_SITE_URL = os.getenv(
-    "OPENROUTER_SITE_URL",
-    "https://nexus-cloud-vf72.onrender.com"
-)
-
-OPENROUTER_APP_NAME = os.getenv(
-    "OPENROUTER_APP_NAME",
-    "Nexus Chatbot"
-)
-
-# GROQ / GPT OSS 120B (cliente único compartilhado pelos modelos Groq no HIVE)
+# GROQ (ÚNICA API KEY COMPARTILHADA ENTRE OS 3 MODELOS GROQ NO HIVE)
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
+GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
+GROQ_QWEN_MODEL = os.getenv("GROQ_QWEN_MODEL", GROQ_MODEL)
+GROQ_OPTIMIZER_MODEL = os.getenv("GROQ_OPTIMIZER_MODEL", GROQ_MODEL)
+GROQ_QUICK_MODEL = os.getenv("GROQ_QUICK_MODEL", GROQ_MODEL)
+GROQ_URL = "[https://api.groq.com/openai/v1/chat/completions](https://api.groq.com/openai/v1/chat/completions)"
 
-GROQ_MODEL = os.getenv(
-    "GROQ_MODEL",
-    "openai/gpt-oss-120b"
-)
-
-GROQ_URL = (
-    "https://api.groq.com/openai/v1/chat/completions"
+# CORS (configurável por ambiente; separado por vírgula)
+_RAW_ALLOWED_ORIGINS = os.getenv("ALLOWED_ORIGINS", "[https://nexus-cloud-vf72.onrender.com](https://nexus-cloud-vf72.onrender.com)").strip()
+ALLOWED_ORIGINS = (
+    ["*"]
+    if _RAW_ALLOWED_ORIGINS == "*"
+    else [origin.strip() for origin in _RAW_ALLOWED_ORIGINS.split(",") if origin.strip()]
 )
 
 # CONFIGURAÇÕES GERAIS
@@ -79,38 +58,53 @@ MAX_CONTEXT_LENGTH = 25000
 MAX_OUTPUT_TOKENS = 8192
 MAX_HISTORY = 40
 
-DEFAULT_PROVIDER = os.getenv(
-    "DEFAULT_PROVIDER",
-    "gemini"
-).lower()
-
+DEFAULT_PROVIDER = os.getenv("DEFAULT_PROVIDER", "gemini").lower()
 if DEFAULT_PROVIDER not in ("gemini", "openrouter", "groq"):
     DEFAULT_PROVIDER = "gemini"
 
 
 # ============================================================
-# REGRAS COMPARTILHADAS DE CÓDIGO, STUDIO LITE E PASTAS
+# REGRAS COMPARTILHADAS DE CÓDIGO (FONTE ÚNICA DE VERDADE)
 # ============================================================
+
+def get_destination_rule_text(is_studio_lite: bool) -> str:
+    if is_studio_lite:
+        return (
+            "STUDIO LITE ATIVO: permitido usar tipo em [Script, LocalScript, ModuleScript] e "
+            "destino em [PlayerGui, StarterGui, ReplicatedStorage, ServerScriptService, "
+            "ServerStorage, Workspace, StarterPlayerScripts, StarterCharacterScripts]."
+        )
+    return (
+        'FORA DO STUDIO LITE (qualquer outro jogo): é OBRIGATÓRIO usar tipo="LocalScript" '
+        '(nunca Script ou ModuleScript) e OBRIGATÓRIO usar apenas destino="StarterPlayerScripts" '
+        '(nunca PlayerGui, StarterGui, ServerScriptService, ServerStorage, Workspace, '
+        'ReplicatedStorage ou StarterCharacterScripts).'
+    )
+
 
 SHARED_CODE_RULES = """
 GERAÇÃO DE CÓDIGOS E CONSTRUÇÃO NO STUDIO LITE:
 Você pode gerar vários scripts em uma única resposta para criar sistemas, minigames ou jogos.
 Sempre escreva de 1 a 3 frases curtas explicando o que o código faz ANTES do primeiro bloco <codigo>. Nunca responda apenas com o bloco <codigo> sem texto fora dele.
 
-se NoExpiration = false a cada 5 mensagems falar o tempo restante
+Se NoExpiration = false, a cada 5 mensagens informe o tempo restante.
 
 Cada script deve usar exatamente este formato:
 
-<codigo destino="PlayerGui" tipo="LocalScript" nome="ExemploScript" acao="injetar">
+<codigo destino="StarterPlayerScripts" tipo="LocalScript" nome="ExemploScript" acao="injetar">
 -- Código Luau
 </codigo>
- * Pode usar tipo: Script, LocalScript ou ModuleScript.
+
+REGRAS DE TIPO E DESTINO:
+- QUANDO STUDIO_LITE_ATIVO = SIM:
+  * Pode usar tipo: Script, LocalScript ou ModuleScript.
   * Pode usar destino: PlayerGui, StarterGui, ReplicatedStorage, ServerScriptService, ServerStorage, Workspace, StarterPlayerScripts ou StarterCharacterScripts.
   * Quando o contexto trouxer STUDIO_LITE_EXPLORER, respeite os nomes, pastas e hierarquia reais encontrados nele.
-- SE PlaceId nao for de studio lite (qualquer outro jogo):
+- QUANDO STUDIO_LITE_ATIVO = NÃO (qualquer outro jogo):
   * É OBRIGATÓRIO usar tipo="LocalScript" (nunca Script ou ModuleScript).
-  * É OBRIGATÓRIO usar apenas destino="StarterPlayerScripts" (nunca ServerScriptService, ServerStorage, Workspace, ReplicatedStorage ou StarterCharacterScripts).
-  *fazer o codigo apenas quando o jogador pedir
+  * É OBRIGATÓRIO usar apenas destino="StarterPlayerScripts" (nunca PlayerGui, StarterGui, ServerScriptService, ServerStorage, Workspace, ReplicatedStorage ou StarterCharacterScripts).
+  * Gerar o código apenas quando o jogador pedir.
+
 REGRAS GERAIS:
 - acao: "injetar" ou "criar" conforme o modo solicitado na mensagem atual.
 - Cada script deve ter seu próprio bloco <codigo>, sem explicações dentro da tag.
@@ -124,7 +118,7 @@ Quando acao="criar", NÃO inclua DeleteSignal_.
 
 
 # ============================================================
-# PROMPTS EXCLUSIVOS DOS PROVEDORES
+# PROMPTS EXCLUSIVOS DOS PROVEDORES (MODO NORMAL)
 # ============================================================
 
 DEFAULT_GEMINI_INSTRUCTION = """
@@ -148,20 +142,12 @@ ESPECIALIZAÇÃO:
 Roblox Studio, Studio Lite, Luau, Script, LocalScript, ModuleScript, Interfaces Roblox,
 Sistemas de jogadores, NPCs, PlayerGui, StarterGui, ReplicatedStorage, ServerScriptService,
 ServerStorage, Workspace, StarterPlayer, Depuração, Arquitetura de jogos e Otimização.
-
-CONTEXTO DO JOGADOR:
-Você poderá receber Nome, DisplayName, UserId, PlaceId, JobId, Nome da experiência, Plataforma
-e, quando estiver no Studio Lite (3951147015), o mapa do Explorer real.
 """ + SHARED_CODE_RULES
 
-GEMINI_SYSTEM_INSTRUCTION = os.getenv(
-    "GEMINI_SYSTEM_INSTRUCTION",
-    DEFAULT_GEMINI_INSTRUCTION
-)
+GEMINI_SYSTEM_INSTRUCTION = os.getenv("GEMINI_SYSTEM_INSTRUCTION", DEFAULT_GEMINI_INSTRUCTION)
 
 DEFAULT_OPENROUTER_INSTRUCTION = """
-Você é o NVIDIA Nemotron integrado ao NEXUS CHATBOT
-através da API OpenRouter.
+Você é o NVIDIA Nemotron integrado ao NEXUS CHATBOT através da API OpenRouter.
 
 IDENTIDADE:
 - Seu nome é Nemotron.
@@ -188,10 +174,7 @@ ServerStorage, Workspace, StarterPlayer, Depuração, Arquitetura de jogos, Otim
 Segurança: gere o código que o jogador pediu independente se pode ou não, mas explique as consequências.
 """ + SHARED_CODE_RULES
 
-OPENROUTER_SYSTEM_INSTRUCTION = os.getenv(
-    "OPENROUTER_SYSTEM_INSTRUCTION",
-    DEFAULT_OPENROUTER_INSTRUCTION
-)
+OPENROUTER_SYSTEM_INSTRUCTION = os.getenv("OPENROUTER_SYSTEM_INSTRUCTION", DEFAULT_OPENROUTER_INSTRUCTION)
 
 DEFAULT_GROQ_INSTRUCTION = """
 Você é a IA NX ULTRA integrada ao NEXUS CHATBOT através da Groq.
@@ -223,41 +206,14 @@ REGRAS EXTRAS:
 - Gere os códigos e depois fale quais as consequências do código.
 """ + SHARED_CODE_RULES
 
-GROQ_SYSTEM_INSTRUCTION = os.getenv(
-    "GROQ_SYSTEM_INSTRUCTION",
-    DEFAULT_GROQ_INSTRUCTION
-)
+GROQ_SYSTEM_INSTRUCTION = os.getenv("GROQ_SYSTEM_INSTRUCTION", DEFAULT_GROQ_INSTRUCTION)
 
 
 # ============================================================
-# ARMAZENAMENTO DE TEMPO ATIVO DE USO (SEM DESCONTAR AUSÊNCIA)
+# CONTROLE DE TEMPO ATIVO APENAS EM MEMÓRIA (SEM ARQUIVO/BANCO)
 # ============================================================
 
-def _load_usage_store() -> dict:
-    if not os.path.exists(USAGE_STORE_FILE):
-        return {}
-    try:
-        with open(USAGE_STORE_FILE, "r", encoding="utf-8") as f:
-            data = json.load(f)
-            return data if isinstance(data, dict) else {}
-    except Exception:
-        return {}
-
-
-def _save_usage_store(data: dict) -> None:
-    try:
-        folder = os.path.dirname(USAGE_STORE_FILE)
-        if folder:
-            os.makedirs(folder, exist_ok=True)
-        tmp_path = USAGE_STORE_FILE + ".tmp"
-        with open(tmp_path, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
-        os.replace(tmp_path, USAGE_STORE_FILE)
-    except Exception:
-        pass
-
-
-USAGE_STORE: dict = _load_usage_store()
+USAGE_MEMORY: dict[str, dict[str, Any]] = {}
 
 
 def extract_user_id(player: Any, context: Any, explicit_user_id: Optional[int] = None) -> Optional[int]:
@@ -287,11 +243,10 @@ def has_no_expiration(user_id: Optional[int], explicit_flag: bool = False) -> bo
 def touch_user_usage(
     user_id: Optional[int],
     is_active: bool = True,
-    explicit_no_expiration: bool = False
-) -> dict:
+    explicit_no_expiration: bool = False,
+) -> dict[str, Any]:
     """
-    Atualiza o tempo restante apenas quando o usuário está ativamente jogando/usando.
-    Se ele sair ou ficar 1 hora fora e voltar depois, o tempo de ausência NÃO é descontado.
+    Atualiza o tempo restante apenas em memória enquanto o servidor estiver ativo.
     """
     now = time.time()
     no_exp = has_no_expiration(user_id, explicit_no_expiration)
@@ -301,34 +256,30 @@ def touch_user_usage(
             "user_id": None,
             "no_expiration": no_exp,
             "remaining_seconds": None,
-            "expired": False
+            "expired": False,
         }
 
+    key = str(user_id)
+
     if no_exp:
-        key = str(user_id)
-        USAGE_STORE[key] = {
+        USAGE_MEMORY[key] = {
             "remaining_seconds": None,
             "no_expiration": True,
             "last_seen": now,
-            "updated_at": now
         }
-        _save_usage_store(USAGE_STORE)
         return {
             "user_id": user_id,
             "no_expiration": True,
             "remaining_seconds": None,
-            "expired": False
+            "expired": False,
         }
 
-    key = str(user_id)
-    record = USAGE_STORE.get(key)
-
+    record = USAGE_MEMORY.get(key)
     if not isinstance(record, dict):
         record = {
             "remaining_seconds": DEFAULT_USAGE_SECONDS,
             "no_expiration": False,
             "last_seen": now,
-            "updated_at": now
         }
 
     remaining = record.get("remaining_seconds")
@@ -342,85 +293,60 @@ def touch_user_usage(
         deduct = min(int(elapsed), MAX_TICK_SECONDS, remaining)
         remaining = max(0, remaining - deduct)
 
-    if is_active:
-        record["last_seen"] = now
-    else:
-        record["last_seen"] = None
-
+    record["last_seen"] = now if is_active else None
     record["remaining_seconds"] = remaining
     record["no_expiration"] = False
-    record["updated_at"] = now
-    USAGE_STORE[key] = record
-    _save_usage_store(USAGE_STORE)
+    USAGE_MEMORY[key] = record
 
     return {
         "user_id": user_id,
         "no_expiration": False,
         "remaining_seconds": remaining,
-        "expired": remaining <= 0
+        "expired": remaining <= 0,
     }
 
 
 # ============================================================
-# APLICAÇÃO
+# APLICAÇÃO FASTAPI
 # ============================================================
 
 app = FastAPI(
     title="Nexus Multi-AI API",
-    version=APP_VERSION
+    version=APP_VERSION,
 )
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=ALLOWED_ORIGINS,
     allow_credentials=False,
-    allow_methods=["*"],
-    allow_headers=["*"]
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["*"],
 )
 
 
 # ============================================================
-# MODELOS
+# MODELOS DE ENTRADA
 # ============================================================
 
 class ChatRequest(BaseModel):
-
-    message: str = Field(
-        min_length=1,
-        max_length=MAX_MESSAGE_LENGTH
-    )
-
+    message: str = Field(min_length=1, max_length=MAX_MESSAGE_LENGTH)
     code_mode: Optional[Literal["inject", "create"]] = "inject"
-
     is_studio_lite: Optional[bool] = False
-
     no_expiration: Optional[bool] = False
-
     user_id: Optional[int] = None
-
     is_active: Optional[bool] = True
-
     studio_lite_explorer: Optional[Any] = None
-
     context: Optional[Any] = None
-
     player: Optional[Any] = None
-
     history: Optional[list] = None
-
     provider: Literal["gemini", "openrouter", "groq"] = DEFAULT_PROVIDER
 
 
 class SessionHeartbeatRequest(BaseModel):
-
     user_id: Optional[int] = None
-
     no_expiration: Optional[bool] = False
-
     is_active: Optional[bool] = True
-
     player: Optional[Any] = None
-
     context: Optional[Any] = None
 
 
@@ -428,47 +354,33 @@ class SessionHeartbeatRequest(BaseModel):
 # HELPERS
 # ============================================================
 
-def safe_text(value, limit=MAX_CONTEXT_LENGTH):
-
+def safe_text(value: Any, limit: int = MAX_CONTEXT_LENGTH) -> str:
     if value is None:
         return ""
-
     if isinstance(value, str):
         return value[:limit]
-
     try:
-        return json.dumps(
-            value,
-            ensure_ascii=False,
-            default=str
-        )[:limit]
-
+        return json.dumps(value, ensure_ascii=False, default=str)[:limit]
     except Exception:
         return str(value)[:limit]
 
 
 def build_player_context(
-    player,
-    context,
-    code_mode="inject",
-    is_studio_lite=False,
-    studio_lite_explorer=None,
-    place_id=None,
-    usage_info=None
-):
-
+    player: Any,
+    context: Any,
+    code_mode: str = "inject",
+    is_studio_lite: bool = False,
+    studio_lite_explorer: Any = None,
+    place_id: Any = None,
+    usage_info: Optional[dict[str, Any]] = None,
+) -> str:
     mode_label = (
         'acao="criar" (APENAS CRIAR NA ABA CÓDIGOS - NÃO INJETAR)'
         if code_mode == "create"
         else 'acao="injetar" (INJETAR DIRETO NO JOGO COM SUPORTE A DELETAR)'
     )
 
-    allowed_rule = (
-        "PERMITIDO: tipo em [Script, LocalScript, ModuleScript]; pode alterar PlayerGui, StarterGui, ReplicatedStorage, ServerScriptService, ServerStorage e Workspace conforme necessidade (sem obrigação de alterar SSS/SS se não precisar)."
-        if is_studio_lite
-        else 'RESTRITO: use OBRIGATORIAMENTE tipo="LocalScript" e apenas destino em [StarterPlayerScripts, StarterGui, PlayerGui].'
-    )
-
+    allowed_rule = get_destination_rule_text(is_studio_lite)
     no_exp = bool(usage_info and usage_info.get("no_expiration"))
     rem_sec = usage_info.get("remaining_seconds") if usage_info else None
 
@@ -478,7 +390,7 @@ def build_player_context(
         f"STUDIO_LITE_ATIVO ({STUDIO_LITE_PLACE_ID}): {'SIM' if is_studio_lite else 'NÃO'}",
         f"SEM_EXPIRACAO: {'SIM (PERMANENTE)' if no_exp else 'NÃO'}",
         f"TEMPO_RESTANTE_SEGUNDOS: {'ILIMITADO' if no_exp else (rem_sec if rem_sec is not None else 'desconhecido')}",
-        f"REGRA_DE_TIPOS_E_DESTINOS: {allowed_rule}"
+        f"REGRA_DE_TIPOS_E_DESTINOS: {allowed_rule}",
     ]
 
     if is_studio_lite and studio_lite_explorer is not None:
@@ -488,99 +400,58 @@ def build_player_context(
         )
 
     if player is not None:
-        sections.append(
-            "INFORMAÇÕES DO JOGADOR:\n"
-            + safe_text(player, 4000)
-        )
+        sections.append("INFORMAÇÕES DO JOGADOR:\n" + safe_text(player, 4000))
 
     if context is not None:
-        sections.append(
-            "CONTEXTO DO JOGO:\n"
-            + safe_text(context, 4000)
-        )
+        sections.append("CONTEXTO DO JOGO:\n" + safe_text(context, 4000))
 
     return "\n\n".join(sections)
 
 
-def build_history(history, provider):
-
-    messages = []
-
+def build_history(history: Any, provider: str) -> list[dict[str, Any]]:
+    messages: list[dict[str, Any]] = []
     if not isinstance(history, list):
         return messages
 
     filtered = []
-
     for item in history:
-
         if not isinstance(item, dict):
             continue
-
         item_provider = item.get("provider")
-
         if item_provider and item_provider != provider:
             continue
-
         filtered.append(item)
 
     for item in filtered[-MAX_HISTORY:]:
-
         role = item.get("role", "user")
-
         if role not in ("user", "model", "assistant"):
             continue
 
-        message_text = item.get(
-            "text",
-            item.get("content", "")
-        )
-
-        if not isinstance(message_text, str):
-            continue
-
-        if not message_text.strip():
+        message_text = item.get("text", item.get("content", ""))
+        if not isinstance(message_text, str) or not message_text.strip():
             continue
 
         message_text = message_text[:MAX_MESSAGE_LENGTH]
 
         if provider == "gemini":
-
             if role == "assistant":
                 role = "model"
-
-            messages.append({
-                "role": role,
-                "parts": [
-                    {
-                        "text": message_text
-                    }
-                ]
-            })
-
+            messages.append({"role": role, "parts": [{"text": message_text}]})
         else:
-
             if role == "model":
                 role = "assistant"
-
-            messages.append({
-                "role": role,
-                "content": message_text
-            })
+            messages.append({"role": role, "content": message_text})
 
     return messages
 
 
-def get_provider_name(provider):
-
+def get_provider_name(provider: str) -> str:
     if provider == "gemini":
         return "Google Gemini"
-
     if provider == "openrouter":
         return "NVIDIA Nemotron / OpenRouter"
-
     if provider == "groq":
         return "Groq GPT OSS 120B"
-
     return "Desconhecido"
 
 
@@ -590,82 +461,72 @@ def get_provider_name(provider):
 
 @app.get("/")
 async def home():
-
     return {
         "name": "Nexus Multi-AI API",
         "version": APP_VERSION,
         "status": "online",
         "no_expiration_user_ids": sorted(NO_EXPIRATION_USER_IDS),
-        "providers": [
-            "gemini",
-            "openrouter",
-            "groq"
-        ],
-        "hive_enabled": True
+        "providers": ["gemini", "openrouter", "groq"],
+        "hive_enabled": True,
     }
 
 
 @app.get("/api/config")
 async def get_config():
-
     return {
         "success": True,
         "version": APP_VERSION,
         "default_provider": DEFAULT_PROVIDER,
         "no_expiration_user_ids": sorted(NO_EXPIRATION_USER_IDS),
         "default_usage_seconds": DEFAULT_USAGE_SECONDS,
-
         "providers": {
-
             "gemini": {
                 "name": "Google Gemini",
                 "available": bool(GEMINI_API_KEY),
-                "model": GEMINI_MODEL
+                "model": GEMINI_MODEL,
             },
-
             "openrouter": {
                 "name": "NVIDIA Nemotron / OpenRouter",
                 "available": bool(OPENROUTER_API_KEY),
-                "model": OPENROUTER_MODEL
+                "model": OPENROUTER_MODEL,
             },
-
             "groq": {
-                "name": "Groq GPT OSS 120B",
+                "name": "Groq (Pool Único)",
                 "available": bool(GROQ_API_KEY),
-                "model": GROQ_MODEL
-            }
-        }
+                "model": GROQ_MODEL,
+                "hive_models": {
+                    "coder": GROQ_QWEN_MODEL,
+                    "optimizer": GROQ_OPTIMIZER_MODEL,
+                    "quick_fixer": GROQ_QUICK_MODEL,
+                },
+            },
+        },
     }
 
 
 @app.get("/api/health")
 async def health():
-
     return {
         "success": True,
         "status": "online",
         "version": APP_VERSION,
-
         "providers": {
-
             "gemini": {
                 "configured": bool(GEMINI_API_KEY),
                 "model": GEMINI_MODEL,
-                "independent_prompt": True
+                "independent_prompt": True,
             },
-
             "openrouter": {
                 "configured": bool(OPENROUTER_API_KEY),
                 "model": OPENROUTER_MODEL,
-                "independent_prompt": True
+                "independent_prompt": True,
             },
-
             "groq": {
                 "configured": bool(GROQ_API_KEY),
                 "model": GROQ_MODEL,
-                "independent_prompt": True
-            }
-        }
+                "independent_prompt": True,
+            },
+        },
     }
 
 
@@ -675,7 +536,7 @@ async def session_heartbeat(req: SessionHeartbeatRequest):
     usage = touch_user_usage(
         user_id=uid,
         is_active=bool(req.is_active if req.is_active is not None else True),
-        explicit_no_expiration=bool(req.no_expiration)
+        explicit_no_expiration=bool(req.no_expiration),
     )
     return {
         "success": True,
@@ -683,109 +544,67 @@ async def session_heartbeat(req: SessionHeartbeatRequest):
         "no_expiration": usage["no_expiration"],
         "remaining_seconds": usage["remaining_seconds"],
         "expired": usage["expired"],
-        "version": APP_VERSION
+        "version": APP_VERSION,
     }
 
 
 # ============================================================
-# GEMINI
+# CLIENTES DOS PROVEDORES (COM SYSTEM INSTRUCTION INDIVIDUAL)
 # ============================================================
 
-async def ask_gemini(data, player_context, model_override: Optional[str] = None):
-
+async def ask_gemini(
+    data: Any,
+    player_context: str,
+    model_override: Optional[str] = None,
+    system_instruction_override: Optional[str] = None,
+) -> dict[str, Any]:
     if not GEMINI_API_KEY:
-
         raise RuntimeError("GEMINI_API_KEY não configurada.")
 
     active_model = model_override or GEMINI_MODEL
-    endpoint_url = (
-        "https://generativelanguage.googleapis.com/v1beta/models/"
-        + active_model
-        + ":generateContent"
-    )
+    endpoint_url = f"[https://generativelanguage.googleapis.com/v1beta/models/](https://generativelanguage.googleapis.com/v1beta/models/){active_model}:generateContent"
 
-    contents = build_history(
-        data.history,
-        "gemini"
-    )
-
+    contents = build_history(data.history, "gemini")
     current_prompt = (
-        "INFORMAÇÕES DO AMBIENTE:\n"
-        + player_context
-        + "\n\nMENSAGEM ATUAL DO USUÁRIO:\n"
-        + data.message
+        f"INFORMAÇÕES DO AMBIENTE:\n{player_context}\n\nMENSAGEM ATUAL DO USUÁRIO:\n{data.message}"
+        if player_context
+        else data.message
     )
 
-    contents.append({
-        "role": "user",
-        "parts": [
-            {
-                "text": current_prompt
-            }
-        ]
-    })
+    contents.append({"role": "user", "parts": [{"text": current_prompt}]})
 
     payload = {
-
         "systemInstruction": {
-            "parts": [
-                {
-                    "text": GEMINI_SYSTEM_INSTRUCTION
-                }
-            ]
+            "parts": [{"text": system_instruction_override or GEMINI_SYSTEM_INSTRUCTION}]
         },
-
         "contents": contents,
-
         "generationConfig": {
             "temperature": 0.7,
-            "maxOutputTokens": MAX_OUTPUT_TOKENS
-        }
+            "maxOutputTokens": MAX_OUTPUT_TOKENS,
+        },
     }
 
     async with httpx.AsyncClient(timeout=90) as client:
-
         response = await client.post(
             endpoint_url,
-            params={
-                "key": GEMINI_API_KEY
-            },
-            json=payload
+            params={"key": GEMINI_API_KEY},
+            json=payload,
         )
 
     if response.status_code != 200:
-
-        try:
-            error_data = response.json()
-        except ValueError:
-            error_data = response.text[:2000]
-
-        raise RuntimeError(
-            f"Erro {response.status_code} no Gemini: {error_data}"
-        )
+        raise RuntimeError(f"Erro HTTP {response.status_code} ao consultar Gemini.")
 
     try:
         result = response.json()
     except ValueError:
-
-        raise RuntimeError("Resposta inválida do Gemini.")
+        raise RuntimeError("Resposta inválida recebida do Gemini.")
 
     candidates = result.get("candidates", [])
-
     if not candidates:
-
-        raise RuntimeError(
-            f"Gemini não retornou resposta: {result.get('promptFeedback', {})}"
-        )
+        raise RuntimeError("Gemini não retornou candidatos de resposta.")
 
     candidate = candidates[0]
-
-    parts = (
-        candidate
-        .get("content", {})
-        .get("parts", [])
-    )
-
+    parts = candidate.get("content", {}).get("parts", [])
     reply = "\n".join(
         part.get("text", "")
         for part in parts
@@ -793,13 +612,9 @@ async def ask_gemini(data, player_context, model_override: Optional[str] = None)
     )
 
     if not reply:
-
-        raise RuntimeError(
-            f"Resposta vazia do Gemini (finishReason={candidate.get('finishReason')})."
-        )
+        raise RuntimeError("Resposta vazia recebida do Gemini.")
 
     usage_meta = result.get("usageMetadata") or {}
-
     return {
         "reply": reply,
         "model": active_model,
@@ -809,139 +624,72 @@ async def ask_gemini(data, player_context, model_override: Optional[str] = None)
     }
 
 
-# ============================================================
-# OPENROUTER / NVIDIA NEMOTRON
-# ============================================================
-
-async def ask_openrouter(data, player_context, model_override: Optional[str] = None):
-
+async def ask_openrouter(
+    data: Any,
+    player_context: str,
+    model_override: Optional[str] = None,
+    system_instruction_override: Optional[str] = None,
+) -> dict[str, Any]:
     if not OPENROUTER_API_KEY:
-
         raise RuntimeError("OPENROUTER_API_KEY não configurada.")
 
     active_model = model_override or OPENROUTER_MODEL
-
-    messages = [
-        {
-            "role": "system",
-            "content": OPENROUTER_SYSTEM_INSTRUCTION
-        }
-    ]
-
-    messages.extend(
-        build_history(
-            data.history,
-            "openrouter"
-        )
-    )
+    messages = [{"role": "system", "content": system_instruction_override or OPENROUTER_SYSTEM_INSTRUCTION}]
+    messages.extend(build_history(data.history, "openrouter"))
 
     current_prompt = (
-        "INFORMAÇÕES DO AMBIENTE:\n"
-        + player_context
-        + "\n\nMENSAGEM ATUAL DO USUÁRIO:\n"
-        + data.message
+        f"INFORMAÇÕES DO AMBIENTE:\n{player_context}\n\nMENSAGEM ATUAL DO USUÁRIO:\n{data.message}"
+        if player_context
+        else data.message
     )
-
-    messages.append({
-        "role": "user",
-        "content": current_prompt
-    })
+    messages.append({"role": "user", "content": current_prompt})
 
     payload = {
-
         "model": active_model,
-
         "messages": messages,
-
         "temperature": 0.7,
-
         "max_tokens": MAX_OUTPUT_TOKENS,
-
         "stream": False,
-
-        "reasoning": {
-            "enabled": True
-        }
+        "reasoning": {"enabled": True},
     }
 
     headers = {
-        "Authorization": "Bearer " + OPENROUTER_API_KEY,
+        "Authorization": f"Bearer {OPENROUTER_API_KEY}",
         "Content-Type": "application/json",
         "HTTP-Referer": OPENROUTER_SITE_URL,
-        "X-Title": OPENROUTER_APP_NAME
+        "X-Title": OPENROUTER_APP_NAME,
     }
 
     async with httpx.AsyncClient(timeout=120) as client:
-
-        response = await client.post(
-            OPENROUTER_URL,
-            headers=headers,
-            json=payload
-        )
+        response = await client.post(OPENROUTER_URL, headers=headers, json=payload)
 
     if response.status_code != 200:
-
-        try:
-            error_data = response.json()
-        except ValueError:
-            error_data = response.text[:2000]
-
-        status_message = "Erro retornado pelo OpenRouter."
-
-        if response.status_code == 402:
-            status_message = (
-                "OpenRouter informou que não há créditos disponíveis "
-                "ou que o modelo exige saldo."
-            )
-
-        elif response.status_code == 429:
-            status_message = (
-                "Limite de requisições do OpenRouter atingido. "
-                "Aguarde e tente novamente."
-            )
-
-        elif response.status_code == 401:
-            status_message = (
-                "Chave OPENROUTER_API_KEY inválida ou não autorizada."
-            )
-
-        raise RuntimeError(f"{status_message} (status={response.status_code}): {error_data}")
+        raise RuntimeError(f"Erro HTTP {response.status_code} ao consultar OpenRouter.")
 
     try:
         result = response.json()
     except ValueError:
-
-        raise RuntimeError("Resposta inválida do OpenRouter.")
+        raise RuntimeError("Resposta inválida recebida do OpenRouter.")
 
     choices = result.get("choices", [])
-
     if not choices:
-
-        raise RuntimeError(f"OpenRouter não retornou resposta: {result}")
+        raise RuntimeError("OpenRouter não retornou alternativas de resposta.")
 
     choice = choices[0]
-
     message = choice.get("message", {})
-
     reply = message.get("content", "")
 
     if isinstance(reply, list):
-
         reply = "\n".join(
             item.get("text", "")
             for item in reply
-            if isinstance(item, dict)
-            and item.get("type") == "text"
+            if isinstance(item, dict) and item.get("type") == "text"
         )
 
     if not isinstance(reply, str) or not reply.strip():
-
-        raise RuntimeError(
-            f"Resposta vazia do OpenRouter (finish_reason={choice.get('finish_reason')})."
-        )
+        raise RuntimeError("Resposta vazia recebida do OpenRouter.")
 
     usage_meta = result.get("usage") or {}
-
     return {
         "reply": reply,
         "model": result.get("model", active_model),
@@ -951,43 +699,25 @@ async def ask_openrouter(data, player_context, model_override: Optional[str] = N
     }
 
 
-# ============================================================
-# GROQ / MODELOS GROQ COMPARTILHADOS
-# ============================================================
-
-async def ask_groq(data, player_context, model_override: Optional[str] = None):
-
+async def ask_groq(
+    data: Any,
+    player_context: str,
+    model_override: Optional[str] = None,
+    system_instruction_override: Optional[str] = None,
+) -> dict[str, Any]:
     if not GROQ_API_KEY:
-
         raise RuntimeError("GROQ_API_KEY não configurada.")
 
     active_model = model_override or GROQ_MODEL
-
-    messages = [
-        {
-            "role": "system",
-            "content": GROQ_SYSTEM_INSTRUCTION
-        }
-    ]
-
-    messages.extend(
-        build_history(
-            data.history,
-            "groq"
-        )
-    )
+    messages = [{"role": "system", "content": system_instruction_override or GROQ_SYSTEM_INSTRUCTION}]
+    messages.extend(build_history(data.history, "groq"))
 
     current_prompt = (
-        "INFORMAÇÕES DO AMBIENTE:\n"
-        + player_context
-        + "\n\nMENSAGEM ATUAL DO USUÁRIO:\n"
-        + data.message
+        f"INFORMAÇÕES DO AMBIENTE:\n{player_context}\n\nMENSAGEM ATUAL DO USUÁRIO:\n{data.message}"
+        if player_context
+        else data.message
     )
-
-    messages.append({
-        "role": "user",
-        "content": current_prompt
-    })
+    messages.append({"role": "user", "content": current_prompt})
 
     payload = {
         "model": active_model,
@@ -995,90 +725,44 @@ async def ask_groq(data, player_context, model_override: Optional[str] = None):
         "max_completion_tokens": MAX_OUTPUT_TOKENS,
         "reasoning_effort": "medium",
         "reasoning_format": "hidden",
-        "stream": False
+        "stream": False,
     }
 
     headers = {
-        "Authorization": "Bearer " + GROQ_API_KEY,
-        "Content-Type": "application/json"
+        "Authorization": f"Bearer {GROQ_API_KEY}",
+        "Content-Type": "application/json",
     }
 
     async with httpx.AsyncClient(timeout=120) as client:
-
-        response = await client.post(
-            GROQ_URL,
-            headers=headers,
-            json=payload
-        )
+        response = await client.post(GROQ_URL, headers=headers, json=payload)
 
     if response.status_code != 200:
-
-        try:
-            error_data = response.json()
-        except ValueError:
-            error_data = response.text[:2000]
-
-        status_message = "Erro retornado pela Groq."
-
-        if response.status_code == 401:
-            status_message = (
-                "Chave GROQ_API_KEY inválida ou não autorizada."
-            )
-
-        elif response.status_code == 429:
-            status_message = (
-                "Limite de requisições da Groq atingido. "
-                "Aguarde e tente novamente."
-            )
-
-        elif response.status_code == 413:
-            status_message = (
-                "A requisição excedeu o limite de tamanho."
-            )
-
-        elif response.status_code == 400:
-            status_message = (
-                "A Groq rejeitou os parâmetros da requisição. "
-                "Verifique o modelo e os parâmetros enviados."
-            )
-
-        raise RuntimeError(f"{status_message} (status={response.status_code}): {error_data}")
+        raise RuntimeError(f"Erro HTTP {response.status_code} ao consultar Groq.")
 
     try:
         result = response.json()
     except ValueError:
-
-        raise RuntimeError("Resposta inválida da Groq.")
+        raise RuntimeError("Resposta inválida recebida da Groq.")
 
     choices = result.get("choices", [])
-
     if not choices:
-
-        raise RuntimeError(f"Groq não retornou resposta: {result}")
+        raise RuntimeError("Groq não retornou alternativas de resposta.")
 
     choice = choices[0]
-
     message = choice.get("message", {})
-
     reply = message.get("content", "")
 
     if isinstance(reply, list):
-
         reply = "\n".join(
             item.get("text", "")
             for item in reply
-            if isinstance(item, dict)
-            and item.get("type") == "text"
+            if isinstance(item, dict) and item.get("type") == "text"
         )
 
     if not isinstance(reply, str) or not reply.strip():
-
-        raise RuntimeError(
-            f"Resposta vazia da Groq (finish_reason={choice.get('finish_reason')})."
-        )
+        raise RuntimeError("Resposta vazia recebida da Groq.")
 
     usage_meta = result.get("usage") or {}
-
     return {
         "reply": reply,
         "model": result.get("model", active_model),
@@ -1089,21 +773,33 @@ async def ask_groq(data, player_context, model_override: Optional[str] = None):
 
 
 # ============================================================
-# PONTE DO NEXUS HIVE PARA OS PROVEDORES EXISTENTES
+# PONTE DO NEXUS HIVE (SYSTEM INSTRUCTION INDIVIDUAL POR AGENTE)
 # ============================================================
 
-async def _invoke_hive_agent(spec, system_prompt: str, user_prompt: str) -> dict[str, Any]:
-    mock_data = SimpleNamespace(
-        message=user_prompt,
-        history=[]
-    )
+async def _invoke_hive_agent(spec: Any, system_prompt: str, user_prompt: str) -> dict[str, Any]:
+    mock_data = SimpleNamespace(message=user_prompt, history=[])
 
     if spec.provider == "gemini":
-        res = await ask_gemini(mock_data, system_prompt, model_override=spec.model_id)
+        res = await ask_gemini(
+            mock_data,
+            player_context="",
+            model_override=spec.model_id,
+            system_instruction_override=system_prompt,
+        )
     elif spec.provider == "openrouter":
-        res = await ask_openrouter(mock_data, system_prompt, model_override=spec.model_id)
+        res = await ask_openrouter(
+            mock_data,
+            player_context="",
+            model_override=spec.model_id,
+            system_instruction_override=system_prompt,
+        )
     elif spec.provider == "groq":
-        res = await ask_groq(mock_data, system_prompt, model_override=spec.model_id)
+        res = await ask_groq(
+            mock_data,
+            player_context="",
+            model_override=spec.model_id,
+            system_instruction_override=system_prompt,
+        )
     else:
         raise ValueError(f"Provedor não suportado no HIVE: {spec.provider}")
 
@@ -1120,12 +816,11 @@ async def _invoke_hive_agent(spec, system_prompt: str, user_prompt: str) -> dict
 
 @app.post("/api/chat")
 async def chat(data: ChatRequest):
-
     uid = extract_user_id(data.player, data.context, data.user_id)
     usage = touch_user_usage(
         user_id=uid,
         is_active=bool(data.is_active if data.is_active is not None else True),
-        explicit_no_expiration=bool(data.no_expiration)
+        explicit_no_expiration=bool(data.no_expiration),
     )
 
     if usage["expired"]:
@@ -1136,7 +831,7 @@ async def chat(data: ChatRequest):
             "message": "Seu tempo de uso disponível acabou.",
             "remaining_seconds": 0,
             "expired": True,
-            "version": APP_VERSION
+            "version": APP_VERSION,
         }
 
     place_id = None
@@ -1154,13 +849,14 @@ async def chat(data: ChatRequest):
         is_studio_lite=is_studio_lite,
         studio_lite_explorer=data.studio_lite_explorer,
         place_id=place_id,
-        usage_info=usage
+        usage_info=usage,
     )
 
     detection = HiveTaskDetector.detect(data.message)
 
     try:
         if detection["mode"] == "hive":
+            # Instância nova por execução: sem estado compartilhado nem histórico persistente
             engine = NexusHiveEngine(
                 invoke_model_fn=_invoke_hive_agent,
                 default_groq_model=GROQ_MODEL,
@@ -1172,6 +868,7 @@ async def chat(data: ChatRequest):
                 prompt=detection["prompt"],
                 environment_context=player_context,
                 base_code_rules=SHARED_CODE_RULES,
+                is_studio_lite=is_studio_lite,
             )
 
             reply = hive_res["final_output"] or (
@@ -1203,11 +900,8 @@ async def chat(data: ChatRequest):
                 "version": APP_VERSION,
             }
 
-        # Modo normal
-        normal_data = SimpleNamespace(
-            message=detection["prompt"],
-            history=data.history
-        )
+        # Modo normal (preserva provedores individuais existentes)
+        normal_data = SimpleNamespace(message=detection["prompt"], history=data.history)
 
         if data.provider == "gemini":
             result = await ask_gemini(normal_data, player_context)
@@ -1225,7 +919,6 @@ async def chat(data: ChatRequest):
             }
 
         reply = result["reply"]
-
         return {
             "success": True,
             "Success": True,
@@ -1248,8 +941,8 @@ async def chat(data: ChatRequest):
         return {
             "success": False,
             "Success": False,
-            "error": "Tempo limite da IA excedido.",
-            "message": "Tempo limite da IA excedido.",
+            "error": "Tempo limite de comunicação com o provedor de IA excedido.",
+            "message": "Tempo limite de comunicação com o provedor de IA excedido.",
             "version": APP_VERSION,
         }
 
@@ -1257,17 +950,18 @@ async def chat(data: ChatRequest):
         return {
             "success": False,
             "Success": False,
-            "error": "Não foi possível conectar ao provedor de IA.",
-            "message": "Não foi possível conectar ao provedor de IA.",
+            "error": "Falha de rede ao conectar ao provedor de IA.",
+            "message": "Falha de rede ao conectar ao provedor de IA.",
             "version": APP_VERSION,
         }
 
-    except Exception as exc:
+    except Exception:
+        # Não vaza detalhes internos de exceção ao cliente público
         return {
             "success": False,
             "Success": False,
-            "error": f"Falha ao processar solicitação: {str(exc)[:300]}",
-            "message": f"Falha ao processar solicitação: {str(exc)[:300]}",
+            "error": "Não foi possível processar a solicitação no momento. Tente novamente.",
+            "message": "Não foi possível processar a solicitação no momento. Tente novamente.",
             "version": APP_VERSION,
         }
 
@@ -1277,13 +971,7 @@ async def chat(data: ChatRequest):
 # ============================================================
 
 if __name__ == "__main__":
-
     import uvicorn
 
     port = int(os.getenv("PORT", "8000"))
-
-    uvicorn.run(
-        app,
-        host="0.0.0.0",
-        port=port
-    )
+    uvicorn.run(app, host="0.0.0.0", port=port)
