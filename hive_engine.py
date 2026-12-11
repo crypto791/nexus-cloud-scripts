@@ -9,7 +9,7 @@ from typing import Any, Callable, Coroutine, Literal, Optional
 
 ProviderName = Literal["gemini", "openrouter", "groq"]
 AgentRoleKey = Literal["coder", "optimizer", "quick_fixer", "analyst", "auditor"]
-AgentActivityStatus = Literal["idle", "running", "waiting", "done", "error"]
+AgentActivityStatus = Literal["idle", "running", "waiting", "done", "error", "skipped"]
 
 
 @dataclass
@@ -35,8 +35,10 @@ class HiveModelSpec:
 class DebateTurn:
     id: str
     round: int
+    from_agent_key: str
     from_agent: str
     from_model: str
+    to_agent_key: Optional[str]
     to_agent: Optional[str]
     to_model: Optional[str]
     content: str
@@ -47,6 +49,7 @@ class DebateTurn:
 @dataclass
 class AuditRecord:
     round: int
+    technical_valid: bool
     approved: bool
     issues_found: list[str]
     resolved_issues: list[str]
@@ -125,7 +128,7 @@ class HiveTaskDetector:
 
 
 # ============================================================
-# 2. FILA E CONTROLE POR PROVEDOR (SEM DUPLICAR GROQ)
+# 2. FILA E CONTROLE POR PROVEDOR (CLIENTE ÚNICO GROQ)
 # ============================================================
 
 class ProviderRateLimiter:
@@ -138,7 +141,7 @@ class ProviderRateLimiter:
     async def execute(
         self,
         coro_factory: Callable[[], Coroutine[Any, Any, dict[str, Any]]],
-        timeout_seconds: float = 95.0,
+        timeout_seconds: float = 100.0,
         failures_log: Optional[list[dict[str, Any]]] = None,
         label: str = "",
     ) -> dict[str, Any]:
@@ -164,7 +167,7 @@ class ProviderRateLimiter:
                     failures_log.append({
                         "label": label,
                         "attempt": attempt,
-                        "error": msg[:400],
+                        "error": msg[:300],
                         "backoff_seconds": backoff,
                         "timestamp": time.time(),
                     })
@@ -211,13 +214,18 @@ class RoundDebateManager:
             flags=re.I,
         ).strip()
 
+        if not cleaned:
+            return None
+
         self.counts[from_agent.agent_key] = self.counts.get(from_agent.agent_key, 0) + 1
 
         turn = DebateTurn(
             id=f"deb_r{self.round_number}_{uuid.uuid4().hex[:8]}",
             round=self.round_number,
+            from_agent_key=from_agent.agent_key,
             from_agent=from_agent.display_name,
             from_model=from_agent.model_id,
+            to_agent_key=to_agent.agent_key if to_agent else None,
             to_agent=to_agent.display_name if to_agent else None,
             to_model=to_agent.model_id if to_agent else None,
             content=cleaned,
@@ -227,8 +235,10 @@ class RoundDebateManager:
         self.messages.append(turn)
         return turn
 
-    def should_stop(self, agent_keys: list[str]) -> bool:
-        if all(not self.can_speak(k) for k in agent_keys):
+    def should_stop(self, active_agent_keys: list[str]) -> bool:
+        if not active_agent_keys:
+            return True
+        if all(not self.can_speak(k) for k in active_agent_keys):
             return True
         if len(self.messages) >= 2:
             if not self.messages[-1].has_new_argument and not self.messages[-2].has_new_argument:
@@ -237,7 +247,7 @@ class RoundDebateManager:
 
 
 # ============================================================
-# 4. DIVISÃO INTELIGENTE DE CÓDIGO GRANDE
+# 4. DIVISÃO E VALIDAÇÃO DE CÓDIGO
 # ============================================================
 
 def split_code_preserving_context(text: str, max_chunk_chars: int = 9000) -> list[str]:
@@ -284,8 +294,52 @@ def split_code_preserving_context(text: str, max_chunk_chars: int = 9000) -> lis
     return chunks
 
 
+def validate_code_structure(text: str, expects_code: bool, is_studio_lite: bool) -> list[str]:
+    """
+    Validação técnica determinística separada do parecer do auditor IA.
+    """
+    errors: list[str] = []
+    cleaned = (text or "").strip()
+    if not cleaned:
+        errors.append("Resposta vazia retornada pelo modelo.")
+        return errors
+
+    open_tags = re.findall(r"<codigo\b([^>]*)>", cleaned, flags=re.I)
+    close_tags = re.findall(r"</codigo>", cleaned, flags=re.I)
+
+    if len(open_tags) != len(close_tags):
+        errors.append(
+            f"Tags <codigo> desbalanceadas ({len(open_tags)} aberturas para {len(close_tags)} fechamentos)."
+        )
+
+    if expects_code and len(open_tags) == 0:
+        errors.append("Nenhum bloco <codigo> encontrado na resposta.")
+
+    for attrs in open_tags:
+        tipo_match = re.search(r'\btipo\s*=\s*"([^"]+)"', attrs, flags=re.I)
+        dest_match = re.search(r'\bdestino\s*=\s*"([^"]+)"', attrs, flags=re.I)
+        acao_match = re.search(r'\bacao\s*=\s*"([^"]+)"', attrs, flags=re.I)
+
+        if not tipo_match or not dest_match or not acao_match:
+            errors.append("Bloco <codigo> sem atributos obrigatórios (destino, tipo, nome, acao).")
+            continue
+
+        tipo = tipo_match.group(1)
+        destino = dest_match.group(1)
+
+        if not is_studio_lite:
+            if tipo != "LocalScript":
+                errors.append(f"Fora do Studio Lite, tipo='{tipo}' não é permitido (use LocalScript).")
+            if destino != "StarterPlayerScripts":
+                errors.append(
+                    f"Fora do Studio Lite, destino='{destino}' não é permitido (use StarterPlayerScripts)."
+                )
+
+    return errors
+
+
 # ============================================================
-# 5. ORQUESTRADOR NEXUS HIVE
+# 5. ORQUESTRADOR NEXUS HIVE (EM MEMÓRIA POR EXECUÇÃO)
 # ============================================================
 
 class NexusHiveEngine:
@@ -301,14 +355,16 @@ class NexusHiveEngine:
     ):
         self.invoke_model = invoke_model_fn
 
-        qwen_model = os.getenv("GROQ_QWEN_MODEL", default_groq_model)
-        optimizer_model = os.getenv("GROQ_OPTIMIZER_MODEL", default_groq_model)
-        quick_model = os.getenv("GROQ_QUICK_MODEL", default_groq_model)
+        qwen_model = os.getenv("GROQ_QWEN_MODEL", default_groq_model).strip() or default_groq_model
+        optimizer_model = os.getenv("GROQ_OPTIMIZER_MODEL", default_groq_model).strip() or default_groq_model
+        quick_model = os.getenv("GROQ_QUICK_MODEL", default_groq_model).strip() or default_groq_model
+        gemini_model = os.getenv("HIVE_GEMINI_MODEL", default_gemini_model).strip() or default_gemini_model
+        auditor_model = os.getenv("HIVE_OPENROUTER_MODEL", default_openrouter_model).strip() or default_openrouter_model
 
         self.agents: dict[AgentRoleKey, HiveModelSpec] = {
             "coder": HiveModelSpec(
                 agent_key="coder",
-                display_name="Qwen 27B",
+                display_name="Qwen 3.8 27B",
                 provider="groq",
                 model_id=qwen_model,
                 roles=(role_overrides or {}).get("coder", ["Programador principal"]),
@@ -318,31 +374,32 @@ class NexusHiveEngine:
                 display_name="GPT OSS 120B",
                 provider="groq",
                 model_id=optimizer_model,
-                roles=(role_overrides or {}).get("optimizer", ["Especialista em otimização e refatoração"]),
+                roles=(role_overrides or {}).get("optimizer", ["Otimizador e refatorador"]),
             ),
             "quick_fixer": HiveModelSpec(
                 agent_key="quick_fixer",
                 display_name="GPT OSS 20B",
                 provider="groq",
                 model_id=quick_model,
-                roles=(role_overrides or {}).get("quick_fixer", ["Especialista em correções rápidas"]),
+                roles=(role_overrides or {}).get("quick_fixer", ["Correções rápidas"]),
             ),
             "analyst": HiveModelSpec(
                 agent_key="analyst",
                 display_name="Gemini 3.5 Flash Lite",
                 provider="gemini",
-                model_id=os.getenv("HIVE_GEMINI_MODEL", default_gemini_model),
+                model_id=gemini_model,
                 roles=(role_overrides or {}).get("analyst", ["Analista independente"]),
             ),
             "auditor": HiveModelSpec(
                 agent_key="auditor",
                 display_name="NVIDIA Nemotron 3 Ultra 550B",
                 provider="openrouter",
-                model_id=os.getenv("HIVE_OPENROUTER_MODEL", default_openrouter_model),
-                roles=(role_overrides or {}).get("auditor", ["Auditor e revisor final"]),
+                model_id=auditor_model,
+                roles=(role_overrides or {}).get("auditor", ["Auditor final"]),
             ),
         }
 
+        # Fila e rate limiter compartilhados na Groq (1 chave para os 3 modelos Groq)
         self.limiters: dict[ProviderName, ProviderRateLimiter] = {
             "groq": ProviderRateLimiter(min_interval_seconds=0.35, max_retries=3),
             "gemini": ProviderRateLimiter(min_interval_seconds=0.30, max_retries=3),
@@ -354,14 +411,19 @@ class NexusHiveEngine:
         spec.status = status
         spec.current_task = task
 
-    async def _call_agent(
+    async def _call_agent_safe(
         self,
         key: AgentRoleKey,
         system_prompt: str,
         user_prompt: str,
         task_label: str,
         failures_log: list[dict[str, Any]],
-    ) -> str:
+        required: bool = False,
+    ) -> Optional[str]:
+        """
+        Executa um agente isolando falhas não obrigatórias para que um erro isolado
+        não derrube toda a colaboração do HIVE.
+        """
         spec = self.agents[key]
         self._set_status(key, "running", task_label)
         t0 = time.monotonic()
@@ -381,8 +443,11 @@ class NexusHiveEngine:
             spec.requests_count += 1
             spec.input_tokens += int(res.get("input_tokens") or 0)
             spec.output_tokens += int(res.get("output_tokens") or 0)
+            reply_text = str(res.get("reply") or "").strip()
+            if not reply_text:
+                raise RuntimeError("Resposta vazia retornada pelo modelo.")
             self._set_status(key, "done", f"Concluído: {task_label}")
-            return str(res.get("reply") or "")
+            return reply_text
         except Exception as exc:
             dt = time.monotonic() - t0
             spec.elapsed_seconds += dt
@@ -392,29 +457,55 @@ class NexusHiveEngine:
                 "agent": spec.display_name,
                 "model": spec.model_id,
                 "task": task_label,
-                "error": str(exc)[:400],
+                "error": str(exc)[:300],
                 "timestamp": time.time(),
             })
-            raise
+            if required:
+                raise
+            return None
 
-    def _parse_audit(self, raw_text: str, failures_log: list[dict[str, Any]]) -> AuditRecord:
+    def _parse_audit(
+        self,
+        raw_text: Optional[str],
+        technical_errors: list[str],
+        failures_log: list[dict[str, Any]],
+    ) -> AuditRecord:
+        tech_ok = len(technical_errors) == 0
+
+        if not raw_text:
+            return AuditRecord(
+                round=0,
+                technical_valid=tech_ok,
+                approved=False,
+                issues_found=list(technical_errors) + ["Auditor final não respondeu nesta rodada."],
+                resolved_issues=[],
+                pending_issues=list(technical_errors) + ["Concluir auditoria do revisor final."],
+                summary="Auditoria não concluída por indisponibilidade do auditor.",
+            )
+
         try:
             match = re.search(r"\{[\s\S]*\}", raw_text)
             data = json.loads(match.group(0) if match else raw_text)
             pending = [str(x) for x in (data.get("pending_issues") or data.get("pendingIssues") or [])]
             found = [str(x) for x in (data.get("issues_found") or data.get("issuesFound") or [])]
             resolved = [str(x) for x in (data.get("resolved_issues") or data.get("resolvedIssues") or [])]
-            approved = bool(data.get("approved")) and len(pending) == 0
+
+            # Combina validação técnica determinística com o parecer do auditor IA
+            all_found = list(dict.fromkeys(technical_errors + found))
+            all_pending = list(dict.fromkeys(technical_errors + pending))
+            approved = bool(data.get("approved")) and tech_ok and len(all_pending) == 0
+
             summary = str(
                 data.get("summary")
-                or ("Aprovado na auditoria." if approved else "Problemas pendentes identificados.")
+                or ("Aprovado na auditoria técnica e semântica." if approved else "Problemas pendentes identificados.")
             )
             return AuditRecord(
                 round=0,
+                technical_valid=tech_ok,
                 approved=approved,
-                issues_found=found,
+                issues_found=all_found,
                 resolved_issues=resolved,
-                pending_issues=pending,
+                pending_issues=all_pending,
                 summary=summary,
             )
         except Exception as exc:
@@ -424,40 +515,71 @@ class NexusHiveEngine:
                 "error": f"Falha ao ler JSON da auditoria: {exc}",
                 "timestamp": time.time(),
             })
+            all_issues = list(dict.fromkeys(technical_errors + ["Parecer da auditoria fora do formato estruturado."]))
             return AuditRecord(
                 round=0,
+                technical_valid=tech_ok,
                 approved=False,
-                issues_found=["Não foi possível validar estruturalmente o parecer da auditoria."],
+                issues_found=all_issues,
                 resolved_issues=[],
-                pending_issues=["Confirmar auditoria completa e sem erros pendentes."],
+                pending_issues=all_issues,
                 summary="Auditoria inconclusiva; solução não marcada como aprovada.",
             )
 
-    async def execute(self, prompt: str, environment_context: str, base_code_rules: str) -> dict[str, Any]:
+    async def execute(
+        self,
+        prompt: str,
+        environment_context: str,
+        base_code_rules: str,
+        is_studio_lite: bool = False,
+    ) -> dict[str, Any]:
+        execution_id = uuid.uuid4().hex[:12]
         started_at = time.monotonic()
+
         failures_log: list[dict[str, Any]] = []
         all_debates: list[dict[str, Any]] = []
         audit_records: list[dict[str, Any]] = []
         rounds_history: list[dict[str, Any]] = []
-        total_requests = 0
+        code_versions: list[dict[str, Any]] = []
+        all_improvements: list[str] = []
+        all_fixed_errors: list[str] = []
+
+        expects_code = bool(
+            re.search(r"\b(script|c[oó]digo|luau|lua|python|sistema|jogo|crie|corrija|otimize)\b", prompt, re.I)
+            or "```" in prompt
+            or "<codigo" in prompt
+        )
 
         for k in self.agents:
             self._set_status(k, "waiting", "Na fila do HIVE")
 
+        # ------------------------------------------------------------
+        # ETAPA 1: PROGRAMADOR PRINCIPAL (Qwen 3.8 27B)
+        # ------------------------------------------------------------
         coder_sys = (
-            f"Você é {self.agents['coder'].display_name} ({', '.join(self.agents['coder'].roles)}). "
-            "Produza a primeira implementação completa e funcional.\n" + base_code_rules
+            f"Você é {self.agents['coder'].display_name} ({', '.join(self.agents['coder'].roles)}) no NEXUS HIVE.\n"
+            "Sua missão é escrever a implementação inicial completa, funcional e bem estruturada.\n"
+            "Não entregue código truncado ou incompleto.\n\n"
+            + base_code_rules
         )
         coder_usr = f"AMBIENTE:\n{environment_context}\n\nSOLICITAÇÃO:\n{prompt}"
 
         try:
-            draft = await self._call_agent("coder", coder_sys, coder_usr, "Implementação inicial", failures_log)
-            total_requests += 1
+            draft = await self._call_agent_safe(
+                "coder",
+                coder_sys,
+                coder_usr,
+                "Implementação inicial",
+                failures_log,
+                required=True,
+            )
         except Exception as exc:
             return self._build_payload(
+                execution_id=execution_id,
                 approved=False,
                 rounds_executed=0,
                 final_output="",
+                code_versions=[],
                 improvements=[],
                 fixed_errors=[],
                 audit_records=[],
@@ -465,94 +587,211 @@ class NexusHiveEngine:
                 rounds_history=[],
                 failures_log=failures_log,
                 elapsed_seconds=time.monotonic() - started_at,
-                total_requests=total_requests,
                 honest_notice=f"Não foi possível concluir a colaboração: falha no programador principal ({exc}).",
             )
+
+        assert draft is not None
+        code_versions.append({
+            "version": 1,
+            "round": 0,
+            "stage": "initial_draft",
+            "author": self.agents["coder"].display_name,
+            "content": draft,
+            "timestamp": time.time(),
+        })
 
         current_code = draft
         approved = False
         rounds_executed = 0
 
+        # ------------------------------------------------------------
+        # CICLOS DE COLABORAÇÃO, DEBATE E AUDITORIA (MÁX. 5 CICLOS)
+        # ------------------------------------------------------------
         for round_num in range(1, self.MAX_AUDIT_CYCLES + 1):
             rounds_executed = round_num
+            round_improvements: list[str] = []
+            round_fixes: list[str] = []
 
+            # ETAPA 2: OTIMIZAÇÃO E REFATORAÇÃO (GPT OSS 120B)
             opt_parts = split_code_preserving_context(current_code)
-            opt_outputs = []
+            opt_outputs: list[str] = []
+            opt_failed = False
+
             for idx, part in enumerate(opt_parts, start=1):
                 suffix = f" (parte {idx}/{len(opt_parts)})" if len(opt_parts) > 1 else ""
-                out = await self._call_agent(
+                opt_sys = (
+                    f"Você é {self.agents['optimizer'].display_name} ({', '.join(self.agents['optimizer'].roles)}) no NEXUS HIVE.\n"
+                    "Otimize desempenho, legibilidade e organização mantendo o código completo e válido.\n"
+                    "Nunca corte funções ou blocos pela metade.\n\n"
+                    + base_code_rules
+                )
+                opt_usr = f"AMBIENTE:\n{environment_context}\n\nSOLICITAÇÃO:\n{prompt}\n\nCÓDIGO ATUAL{suffix}:\n{part}"
+                out = await self._call_agent_safe(
                     "optimizer",
-                    f"Você é {self.agents['optimizer'].display_name} ({', '.join(self.agents['optimizer'].roles)}). "
-                    "Otimize desempenho, clareza e organização sem quebrar o comportamento.\n" + base_code_rules,
-                    f"SOLICITAÇÃO ORIGINAL:\n{prompt}\n\nCÓDIGO{suffix}:\n{part}",
+                    opt_sys,
+                    opt_usr,
                     f"Otimização rodada {round_num}{suffix}",
                     failures_log,
+                    required=False,
                 )
-                total_requests += 1
+                if out is None:
+                    opt_failed = True
+                    break
                 opt_outputs.append(out)
-            optimized_code = "\n\n".join(opt_outputs)
-            self.agents["optimizer"].suggestions.append(f"Rodada {round_num}: otimização e refatoração aplicadas.")
-            self.agents["optimizer"].fixes_applied += 1
 
-            qfix_code = await self._call_agent(
+            if not opt_failed and opt_outputs:
+                optimized_code = "\n\n".join(opt_outputs)
+                opt_tech_errors = validate_code_structure(optimized_code, expects_code, is_studio_lite)
+                if not opt_tech_errors:
+                    current_code = optimized_code
+                    msg = f"Rodada {round_num}: código otimizado e refatorado por {self.agents['optimizer'].display_name}."
+                    self.agents["optimizer"].suggestions.append(msg)
+                    self.agents["optimizer"].fixes_applied += 1
+                    round_improvements.append(msg)
+                    code_versions.append({
+                        "version": len(code_versions) + 1,
+                        "round": round_num,
+                        "stage": "optimized",
+                        "author": self.agents["optimizer"].display_name,
+                        "content": current_code,
+                        "timestamp": time.time(),
+                    })
+                else:
+                    failures_log.append({
+                        "agent": self.agents["optimizer"].display_name,
+                        "task": f"Validação pós-otimização rodada {round_num}",
+                        "error": f"Saída descartada por falha estrutural: {'; '.join(opt_tech_errors)}",
+                        "timestamp": time.time(),
+                    })
+                    optimized_code = current_code
+            else:
+                optimized_code = current_code
+
+            # ETAPA 3: CORREÇÕES RÁPIDAS (GPT OSS 20B)
+            qfix_sys = (
+                f"Você é {self.agents['quick_fixer'].display_name} ({', '.join(self.agents['quick_fixer'].roles)}) no NEXUS HIVE.\n"
+                "Verifique bugs pontuais, edge cases e erros de sintaxe/lógica, devolvendo o código completo corrigido.\n\n"
+                + base_code_rules
+            )
+            qfix_usr = f"AMBIENTE:\n{environment_context}\n\nSOLICITAÇÃO:\n{prompt}\n\nCÓDIGO PARA REVISÃO RÁPIDA:\n{current_code}"
+            qfix_out = await self._call_agent_safe(
                 "quick_fixer",
-                f"Você é {self.agents['quick_fixer'].display_name} ({', '.join(self.agents['quick_fixer'].roles)}). "
-                "Busque bugs pontuais, edge cases e inconsistências e aplique correções rápidas.\n" + base_code_rules,
-                f"SOLICITAÇÃO:\n{prompt}\n\nCÓDIGO OTIMIZADO:\n{optimized_code}",
+                qfix_sys,
+                qfix_usr,
                 f"Correções rápidas rodada {round_num}",
                 failures_log,
+                required=False,
             )
-            total_requests += 1
-            self.agents["quick_fixer"].fixes_applied += 1
 
-            analysis_text = await self._call_agent(
+            if qfix_out is not None:
+                qfix_tech_errors = validate_code_structure(qfix_out, expects_code, is_studio_lite)
+                if not qfix_tech_errors:
+                    current_code = qfix_out
+                    msg = f"Rodada {round_num}: revisão rápida de bugs aplicada por {self.agents['quick_fixer'].display_name}."
+                    self.agents["quick_fixer"].fixes_applied += 1
+                    round_fixes.append(msg)
+                    code_versions.append({
+                        "version": len(code_versions) + 1,
+                        "round": round_num,
+                        "stage": "quick_fixed",
+                        "author": self.agents["quick_fixer"].display_name,
+                        "content": current_code,
+                        "timestamp": time.time(),
+                    })
+                else:
+                    failures_log.append({
+                        "agent": self.agents["quick_fixer"].display_name,
+                        "task": f"Validação pós-correção rápida rodada {round_num}",
+                        "error": f"Saída descartada por falha estrutural: {'; '.join(qfix_tech_errors)}",
+                        "timestamp": time.time(),
+                    })
+
+            # ETAPA 4: ANÁLISE INDEPENDENTE (Gemini 3.5 Flash Lite)
+            analyst_sys = (
+                f"Você é {self.agents['analyst'].display_name} ({', '.join(self.agents['analyst'].roles)}) no NEXUS HIVE.\n"
+                "Faça uma análise crítica independente da implementação atual: aponte problemas reais, riscos, "
+                "discordâncias técnicas e melhorias objetivas. Não reescreva o projeto inteiro; foque nos achados."
+            )
+            analyst_usr = f"AMBIENTE:\n{environment_context}\n\nSOLICITAÇÃO:\n{prompt}\n\nCÓDIGO ATUAL:\n{current_code}"
+            analysis_text = await self._call_agent_safe(
                 "analyst",
-                f"Você é {self.agents['analyst'].display_name} ({', '.join(self.agents['analyst'].roles)}). "
-                "Faça uma análise crítica independente: aponte falhas, riscos, discordâncias e melhorias.",
-                f"SOLICITAÇÃO:\n{prompt}\n\nVERSÃO ATUAL:\n{qfix_code}",
+                analyst_sys,
+                analyst_usr,
                 f"Análise independente rodada {round_num}",
                 failures_log,
+                required=False,
             )
-            total_requests += 1
-            self.agents["analyst"].findings.append(f"Rodada {round_num}: análise independente concluída.")
 
+            if analysis_text:
+                finding_summary = f"Rodada {round_num}: {analysis_text[:220].replace(chr(10), ' ')}..."
+                self.agents["analyst"].findings.append(finding_summary)
+                round_improvements.append(f"Rodada {round_num} ({self.agents['analyst'].display_name}): análise independente registrada.")
+            else:
+                analysis_text = "Analista independente indisponível nesta rodada."
+
+            # ETAPA 5: DISCUSSÃO ENTRE IAs (MÁX. 2 MENSAGENS POR MODELO NESTA RODADA)
             debate_mgr = RoundDebateManager(round_num)
-            order: list[AgentRoleKey] = ["analyst", "optimizer", "quick_fixer", "coder", "auditor"]
+            participants: list[AgentRoleKey] = ["analyst", "optimizer", "quick_fixer", "coder", "auditor"]
+            active_participants = list(participants)
             step_idx = 0
 
-            while not debate_mgr.should_stop([k for k in order]):
-                speaker_key = order[step_idx % len(order)]
+            while not debate_mgr.should_stop(active_participants):
+                speaker_key = active_participants[step_idx % len(active_participants)]
                 step_idx += 1
 
                 if not debate_mgr.can_speak(speaker_key):
                     continue
 
                 speaker = self.agents[speaker_key]
-                target_key = next((k for k in order if k != speaker_key), "coder")
-                target = self.agents[target_key]
+                # Define interlocutor explícito: responde ao último orador diferente ou ao próximo participante
+                last_other = next(
+                    (m for m in reversed(debate_mgr.messages) if m.from_agent_key != speaker_key),
+                    None,
+                )
+                if last_other and last_other.from_agent_key in self.agents:
+                    target = self.agents[last_other.from_agent_key]  # type: ignore[index]
+                else:
+                    target_key = next((k for k in active_participants if k != speaker_key), "coder")
+                    target = self.agents[target_key]
 
                 prior_txt = "\n".join(
-                    f"- [{m.from_agent} ({m.from_model}) -> {m.to_agent or 'Todos'}]: {m.content}"
+                    f"- [{m.from_agent} ({m.from_model}) -> {m.to_agent or 'Grupo'}]: {m.content}"
                     for m in debate_mgr.messages
                 ) or "Nenhuma mensagem anterior nesta rodada."
 
-                debate_reply = await self._call_agent(
+                debate_sys = (
+                    f"Você é {speaker.display_name} (modelo {speaker.model_id}, papel: {', '.join(speaker.roles)}).\n"
+                    f"Você está em debate técnico direto com {target.display_name} (modelo {target.model_id}).\n"
+                    "Regras obrigatórias:\n"
+                    "1. Não repita argumentos já apresentados no histórico da rodada.\n"
+                    "2. Apresente discordâncias, defesas técnicas, riscos ou sugestões concretas.\n"
+                    "3. Comece a resposta exatamente com 'NOVO:' se trouxer ponto novo, ou 'REPETICAO:' se não houver novidade."
+                )
+                debate_usr = (
+                    f"SOLICITAÇÃO:\n{prompt}\n\n"
+                    f"ANÁLISE INDEPENDENTE:\n{analysis_text[:2500]}\n\n"
+                    f"HISTÓRICO DESTA RODADA DE DEBATE (restam {debate_mgr.remaining(speaker_key)} mensagens suas):\n"
+                    f"{prior_txt}\n\n"
+                    f"Responda diretamente a {target.display_name}."
+                )
+
+                debate_reply = await self._call_agent_safe(
                     speaker_key,
-                    f"Você é {speaker.display_name} (modelo {speaker.model_id}). "
-                    f"Você está debatendo com {target.display_name} (modelo {target.model_id}). "
-                    "Responda de forma objetiva, sem repetir argumentos já feitos. "
-                    "Comece com 'NOVO:' se trouxer argumento/correção/discordância nova, ou 'REPETICAO:' se já foi dito.",
-                    f"Análise de referência:\n{analysis_text[:2500]}\n\n"
-                    f"Mensagens do debate nesta rodada (restam {debate_mgr.remaining(speaker_key)} suas):\n{prior_txt}\n\n"
-                    f"Dirija sua resposta a {target.display_name}.",
+                    debate_sys,
+                    debate_usr,
                     f"Debate rodada {round_num} ({speaker.display_name} -> {target.display_name})",
                     failures_log,
+                    required=False,
                 )
-                total_requests += 1
+
+                if debate_reply is None:
+                    # Remove temporariamente da rodada atual se falhou para não travar o debate
+                    active_participants = [k for k in active_participants if k != speaker_key]
+                    continue
 
                 turn = debate_mgr.add_message(speaker, target, debate_reply)
                 if turn:
-                    turn_dict = {
+                    all_debates.append({
                         "id": turn.id,
                         "round": turn.round,
                         "from_agent": turn.from_agent,
@@ -562,31 +801,49 @@ class NexusHiveEngine:
                         "content": turn.content,
                         "has_new_argument": turn.has_new_argument,
                         "timestamp": turn.timestamp,
-                    }
-                    all_debates.append(turn_dict)
+                    })
 
+            # ETAPA 6: VALIDAÇÃO TÉCNICA SEPARADA + AUDITORIA FINAL (Nemotron 3 Ultra 550B)
+            tech_errors = validate_code_structure(current_code, expects_code, is_studio_lite)
             debate_summary = "\n".join(
                 f"{m.from_agent} -> {m.to_agent or 'Grupo'}: {m.content}"
                 for m in debate_mgr.messages
-            )
-            audit_raw = await self._call_agent(
-                "auditor",
-                f"Você é {self.agents['auditor'].display_name} ({', '.join(self.agents['auditor'].roles)}). "
-                "Audite a solução quanto a correção, consistência, segurança e regras solicitadas. "
-                "Responda APENAS com um objeto JSON válido contendo: "
-                "{\"approved\": bool, \"issues_found\": [str], \"resolved_issues\": [str], \"pending_issues\": [str], \"summary\": str}.",
-                f"SOLICITAÇÃO:\n{prompt}\n\nCÓDIGO CANDIDATO:\n{qfix_code}\n\nDEBATE DA RODADA:\n{debate_summary}",
-                f"Auditoria rodada {round_num}",
-                failures_log,
-            )
-            total_requests += 1
+            ) or "Sem mensagens de debate registradas."
 
-            audit_rec = self._parse_audit(audit_raw, failures_log)
+            auditor_sys = (
+                f"Você é {self.agents['auditor'].display_name} ({', '.join(self.agents['auditor'].roles)}) no NEXUS HIVE.\n"
+                "Realize a auditoria final rigorosa do código/resposta em relação à solicitação e às regras do ambiente.\n"
+                "Responda APENAS com um objeto JSON válido com a estrutura exata:\n"
+                "{\"approved\": boolean, \"issues_found\": [string], \"resolved_issues\": [string], \"pending_issues\": [string], \"summary\": string}."
+            )
+            auditor_usr = (
+                f"AMBIENTE:\n{environment_context}\n\n"
+                f"SOLICITAÇÃO:\n{prompt}\n\n"
+                f"VALIDAÇÃO TÉCNICA PRÉVIA:\n{tech_errors if tech_errors else 'Sem erros estruturais.'}\n\n"
+                f"DEBATE DA RODADA:\n{debate_summary}\n\n"
+                f"CÓDIGO CANDIDATO:\n{current_code}"
+            )
+
+            audit_raw = await self._call_agent_safe(
+                "auditor",
+                auditor_sys,
+                auditor_usr,
+                f"Auditoria final rodada {round_num}",
+                failures_log,
+                required=False,
+            )
+
+            audit_rec = self._parse_audit(audit_raw, tech_errors, failures_log)
             audit_rec.round = round_num
             self.agents["auditor"].errors_found += len(audit_rec.issues_found)
+            if audit_rec.issues_found:
+                self.agents["auditor"].findings.extend(
+                    [f"Rodada {round_num}: {issue}" for issue in audit_rec.issues_found]
+                )
 
             audit_dict = {
                 "round": audit_rec.round,
+                "technical_valid": audit_rec.technical_valid,
                 "approved": audit_rec.approved,
                 "issues_found": audit_rec.issues_found,
                 "resolved_issues": audit_rec.resolved_issues,
@@ -595,15 +852,17 @@ class NexusHiveEngine:
             }
             audit_records.append(audit_dict)
 
-            revised_code: Optional[str] = None
+            all_improvements.extend(round_improvements)
+            all_fixed_errors.extend(round_fixes)
+            for resolved_item in audit_rec.resolved_issues:
+                all_fixed_errors.append(f"Rodada {round_num} (Auditoria): {resolved_item}")
+
             if audit_rec.approved and len(audit_rec.pending_issues) == 0:
-                current_code = qfix_code
                 approved = True
                 rounds_history.append({
                     "round": round_num,
-                    "draft_snapshot": draft,
                     "optimized_snapshot": optimized_code,
-                    "quick_fixed_snapshot": qfix_code,
+                    "candidate_snapshot": current_code,
                     "analysis_notes": analysis_text,
                     "debate_messages": [m for m in all_debates if m["round"] == round_num],
                     "audit": audit_dict,
@@ -611,38 +870,65 @@ class NexusHiveEngine:
                 })
                 break
 
+            # ETAPA 7: CORREÇÃO PÓS-AUDITORIA PELO PROGRAMADOR PRINCIPAL (Qwen 3.8 27B)
             pending_list = (
                 "\n".join(f"- {item}" for item in audit_rec.pending_issues)
-                or "- Revisar inconsistências apontadas."
+                or "- Corrigir inconsistências apontadas na auditoria."
             )
-            revised_code = await self._call_agent(
+            fix_sys = (
+                f"Você é {self.agents['coder'].display_name} ({', '.join(self.agents['coder'].roles)}) no NEXUS HIVE.\n"
+                "Corrija TODOS os problemas pendentes apontados pela auditoria, devolvendo o código completo e válido.\n\n"
+                + base_code_rules
+            )
+            fix_usr = (
+                f"AMBIENTE:\n{environment_context}\n\n"
+                f"SOLICITAÇÃO ORIGINAL:\n{prompt}\n\n"
+                f"CÓDIGO ATUAL:\n{current_code}\n\n"
+                f"PROBLEMAS PENDENTES DA AUDITORIA:\n{pending_list}"
+            )
+
+            revised_code = await self._call_agent_safe(
                 "coder",
-                f"Você é {self.agents['coder'].display_name}. Corrija todos os problemas pendentes listados pela auditoria.\n"
-                + base_code_rules,
-                f"CÓDIGO ATUAL:\n{qfix_code}\n\nPROBLEMAS PENDENTES DA AUDITORIA:\n{pending_list}",
+                fix_sys,
+                fix_usr,
                 f"Correção pós-auditoria rodada {round_num}",
                 failures_log,
+                required=False,
             )
-            total_requests += 1
-            self.agents["coder"].fixes_applied += 1
-            current_code = revised_code
+
+            if revised_code is not None:
+                rev_tech_errors = validate_code_structure(revised_code, expects_code, is_studio_lite)
+                if not rev_tech_errors:
+                    current_code = revised_code
+                    self.agents["coder"].fixes_applied += 1
+                    all_fixed_errors.append(
+                        f"Rodada {round_num}: revisão pós-auditoria aplicada por {self.agents['coder'].display_name}."
+                    )
+                    code_versions.append({
+                        "version": len(code_versions) + 1,
+                        "round": round_num,
+                        "stage": "post_audit_revision",
+                        "author": self.agents["coder"].display_name,
+                        "content": current_code,
+                        "timestamp": time.time(),
+                    })
+                else:
+                    failures_log.append({
+                        "agent": self.agents["coder"].display_name,
+                        "task": f"Validação pós-correção rodada {round_num}",
+                        "error": f"Revisão descartada por falha estrutural: {'; '.join(rev_tech_errors)}",
+                        "timestamp": time.time(),
+                    })
 
             rounds_history.append({
                 "round": round_num,
-                "draft_snapshot": draft,
                 "optimized_snapshot": optimized_code,
-                "quick_fixed_snapshot": qfix_code,
+                "candidate_snapshot": current_code,
                 "analysis_notes": analysis_text,
                 "debate_messages": [m for m in all_debates if m["round"] == round_num],
                 "audit": audit_dict,
                 "revised_snapshot": revised_code,
             })
-
-        improvements = [s for a in self.agents.values() for s in a.suggestions]
-        fixed_errors = []
-        for rec in audit_records:
-            for item in rec.get("resolved_issues", []):
-                fixed_errors.append(f"Rodada {rec['round']}: {item}")
 
         honest_notice = None
         if not approved:
@@ -652,26 +938,29 @@ class NexusHiveEngine:
             )
 
         return self._build_payload(
+            execution_id=execution_id,
             approved=approved,
             rounds_executed=rounds_executed,
             final_output=current_code,
-            improvements=improvements,
-            fixed_errors=fixed_errors,
+            code_versions=code_versions,
+            improvements=all_improvements,
+            fixed_errors=all_fixed_errors,
             audit_records=audit_records,
             all_debates=all_debates,
             rounds_history=rounds_history,
             failures_log=failures_log,
             elapsed_seconds=time.monotonic() - started_at,
-            total_requests=total_requests,
             honest_notice=honest_notice,
         )
 
     def _build_payload(
         self,
         *,
+        execution_id: str,
         approved: bool,
         rounds_executed: int,
         final_output: str,
+        code_versions: list[dict[str, Any]],
         improvements: list[str],
         fixed_errors: list[str],
         audit_records: list[dict[str, Any]],
@@ -679,7 +968,6 @@ class NexusHiveEngine:
         rounds_history: list[dict[str, Any]],
         failures_log: list[dict[str, Any]],
         elapsed_seconds: float,
-        total_requests: int,
         honest_notice: Optional[str],
     ) -> dict[str, Any]:
         agents_panel = {
@@ -703,8 +991,13 @@ class NexusHiveEngine:
             for key, spec in self.agents.items()
         }
 
+        total_requests = sum(v["requests_count"] for v in agents_panel.values())
+        total_input_tokens = sum(v["input_tokens"] for v in agents_panel.values())
+        total_output_tokens = sum(v["output_tokens"] for v in agents_panel.values())
+
         last_audit = audit_records[-1] if audit_records else {
             "round": 0,
+            "technical_valid": False,
             "approved": False,
             "issues_found": [],
             "resolved_issues": [],
@@ -713,12 +1006,15 @@ class NexusHiveEngine:
         }
 
         return {
+            "execution_id": execution_id,
             "approved": approved,
             "honest_notice": honest_notice,
             "final_output": final_output,
             "improvements": improvements,
             "fixed_errors": fixed_errors,
             "control_panel": {
+                "execution_id": execution_id,
+                "ephemeral": True,
                 "activity": [agents_panel[k] for k in ("coder", "optimizer", "quick_fixer", "analyst", "auditor")],
                 "analysis": {
                     "by_agent": {k: v["findings"] + v["suggestions"] for k, v in agents_panel.items()},
@@ -731,9 +1027,12 @@ class NexusHiveEngine:
                     "rounds_executed": rounds_executed,
                     "max_rounds": self.MAX_AUDIT_CYCLES,
                     "total_requests": total_requests,
+                    "total_input_tokens": total_input_tokens,
+                    "total_output_tokens": total_output_tokens,
                     "per_model": {
                         v["display_name"]: {
                             "model_id": v["model_id"],
+                            "roles": v["roles"],
                             "elapsed_seconds": v["elapsed_seconds"],
                             "requests": v["requests_count"],
                             "input_tokens": v["input_tokens"],
@@ -744,6 +1043,7 @@ class NexusHiveEngine:
                 },
                 "audit": {
                     "approved": approved,
+                    "technical_valid": last_audit.get("technical_valid", False),
                     "latest": last_audit,
                     "issues_found": last_audit.get("issues_found", []),
                     "resolved_issues": fixed_errors,
@@ -751,6 +1051,7 @@ class NexusHiveEngine:
                     "history": audit_records,
                 },
                 "discussion": all_debates,
+                "code_versions": code_versions,
                 "history": rounds_history,
                 "failures": failures_log,
             },
