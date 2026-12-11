@@ -58,12 +58,21 @@ class AuditRecord:
 
 
 # ============================================================
-# 1. DETECTOR DE TAREFAS HIVE
+# 1. DETECTOR DE TAREFAS HIVE (SAUDAÇÕES SIMPLES FICAM NO NORMAL)
 # ============================================================
 
 class HiveTaskDetector:
-    SIMPLE_GREETING_PATTERNS = [
-        re.compile(r"^\s*(oi+|ol[aá]+|opa|eai|e a[ií]|bom dia|boa tarde|boa noite|tudo bem\??|valeu|obrigad[oa])\s*[!.?]*\s*$", re.I),
+    SIMPLE_CHAT_PATTERNS = [
+        re.compile(
+            r"^\s*(oi+|ol[aá]+|opa|eai|e a[ií]|salve|fala|bom dia|boa tarde|boa noite|tudo bem\??|tudo bom\??|como vai\??|valeu|obrigad[oa]|vlw|blz| beleza)\s*[!.?]*\s*$",
+            re.I,
+        ),
+    ]
+
+    HIVE_TRIGGER_PATTERNS = [
+        re.compile(r"\b(c[oó]digo|script|localscript|modulescript|sistema|minigame|jogo|ui|gui|menu|bot[aõ]o|comando|remote|event|datastore|tween|hitbox|invent[aá]rio|loja|shop|admin|mod)\b", re.I),
+        re.compile(r"\b(criar|crie|cria|gerar|gere|gera|fazer|fa[cç]a|montar|construir|desenvolver|programar|injetar|corrigir|arrumar|consertar|otimizar|melhorar|revisar|auditar|analisar|debugar|explicar)\b", re.I),
+        re.compile(r"\b(erro|bug|falha|crash|problema|n[aã]o funciona|trava|lag)\b", re.I),
     ]
 
     @classmethod
@@ -75,7 +84,7 @@ class HiveTaskDetector:
             return {
                 "mode": "normal",
                 "prompt": cleaned or text,
-                "reason": "Comando /normal ativado pelo usuário.",
+                "reason": "Modo normal selecionado.",
             }
 
         if re.match(r"^/hive(\s|$)", text, re.I):
@@ -83,21 +92,27 @@ class HiveTaskDetector:
             return {
                 "mode": "hive",
                 "prompt": cleaned or text,
-                "reason": "Comando /hive ativado pelo usuário.",
+                "reason": "Modo HIVE ativado via /hive.",
             }
 
-        if any(p.match(text) for p in cls.SIMPLE_GREETING_PATTERNS):
+        if any(p.match(text) for p in cls.SIMPLE_CHAT_PATTERNS):
             return {
                 "mode": "normal",
                 "prompt": text,
-                "reason": "Saudação simples; modo direto selecionado.",
+                "reason": "Conversa simples/saudação; modo direto selecionado.",
             }
 
-        # Por padrão, envia para a fila colaborativa HIVE para trabalhar em conjunto
+        if any(p.search(text) for p in cls.HIVE_TRIGGER_PATTERNS) or len(text) >= 45:
+            return {
+                "mode": "hive",
+                "prompt": text,
+                "reason": "Tarefa técnica ou elaborada; fila colaborativa HIVE ativada.",
+            }
+
         return {
-            "mode": "hive",
+            "mode": "normal",
             "prompt": text,
-            "reason": "Fila colaborativa HIVE ativa: etapas em cadeia entre os modelos.",
+            "reason": "Mensagem curta simples; modo direto selecionado.",
         }
 
 
@@ -550,7 +565,6 @@ class NexusHiveEngine:
 
         expects_code = bool("<codigo" in prompt or "```" in prompt)
 
-        # 1. RASCUNHO INICIAL (Qwen / Programador)
         coder_sys = (
             f"Você é {self.agents['coder'].display_name} ({', '.join(self.agents['coder'].roles)}) no NEXUS HIVE.\n"
             "Escreva a resposta/implementação inicial clara, útil e bem estruturada.\n"
@@ -571,7 +585,6 @@ class NexusHiveEngine:
         )
 
         if not draft:
-            # Se o primeiro falhou, força passagem para o próximo da fila (Google Gemini)
             draft = await self._call_agent_safe(
                 "analyst",
                 coder_sys,
@@ -616,7 +629,6 @@ class NexusHiveEngine:
         for round_num in range(1, self.MAX_AUDIT_CYCLES + 1):
             rounds_executed = round_num
 
-            # 2. OTIMIZAÇÃO / REFINAMENTO (GPT OSS 120B) — recebe o que o anterior fez
             opt_sys = (
                 f"Você é {self.agents['optimizer'].display_name} ({', '.join(self.agents['optimizer'].roles)}) no NEXUS HIVE.\n"
                 "Receba a saída da etapa anterior, melhore a clareza, eficiência e qualidade, "
@@ -653,7 +665,6 @@ class NexusHiveEngine:
                     "timestamp": time.time(),
                 })
 
-            # 3. REVISÃO RÁPIDA / CORREÇÕES (GPT OSS 20B) — recebe o que o GPT 120B fez
             qfix_sys = (
                 f"Você é {self.agents['quick_fixer'].display_name} ({', '.join(self.agents['quick_fixer'].roles)}) no NEXUS HIVE.\n"
                 "Revise a saída anterior em busca de falhas, detalhes esquecidos ou inconsistências, "
@@ -689,7 +700,6 @@ class NexusHiveEngine:
                     "timestamp": time.time(),
                 })
 
-            # 4. ANÁLISE & APRIMORAMENTO INDEPENDENTE (Google Gemini) — recebe o que o GPT fez
             analyst_sys = (
                 f"Você é {self.agents['analyst'].display_name} ({', '.join(self.agents['analyst'].roles)}) no NEXUS HIVE.\n"
                 "Analise criticamente a saída construída até aqui junto com o GPT e o Qwen, "
@@ -725,7 +735,6 @@ class NexusHiveEngine:
                     "timestamp": time.time(),
                 })
 
-            # 5. AUDITORIA FINAL (NVIDIA Nemotron) — recebe o resultado de todos e fecha a fila
             tech_errors = validate_code_structure(current_output, expects_code, is_studio_lite)
             auditor_sys = (
                 f"Você é {self.agents['auditor'].display_name} ({', '.join(self.agents['auditor'].roles)}) no NEXUS HIVE.\n"
