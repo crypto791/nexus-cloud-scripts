@@ -161,8 +161,59 @@ REGRAS GERAIS:
 - O código não pode ser citado na conversa fora do bloco <codigo>.
 
 EXCLUSÃO DE CÓDIGOS (QUANDO acao="injetar"):
-Quando acao="injetar", inclua o barramento DeleteSignal_ para o NOME_SCRIPT destruir conexões, instâncias criadas e o próprio script ao clicar em DELETAR.
-Quando acao="criar", NÃO inclua DeleteSignal_.
+Quando acao="injetar", inclua: local NOME_DONO = script and script.Name or "MeuCodigo"
+shared._NexusDeleteCleanups = shared._NexusDeleteCleanups or {}
+shared._NexusDeleteCleanups[NOME_DONO] = shared._NexusDeleteCleanups[NOME_DONO] or {}
+
+local ativo = true
+local cleanups = shared._NexusDeleteCleanups[NOME_DONO]
+
+local function registrarLimpeza(item)
+	table.insert(cleanups, item)
+	return item
+end
+
+local function marcarDono(instancia)
+	if instancia and typeof(instancia) == "Instance" then
+		instancia:SetAttribute("_NexusOwner", NOME_DONO)
+		registrarLimpeza(instancia)
+	end
+	return instancia
+end
+
+-- 1. Exemplo de UI/Parte marcada para o DELETAR destruir automaticamente:
+local screenGui = marcarDono(Instance.new("ScreenGui"))
+screenGui.Name = "PainelTemporario"
+screenGui.Parent = game:GetService("Players").LocalPlayer:WaitForChild("PlayerGui")
+
+-- 2. Exemplo de conexão registrada para ser desconectada no DELETAR:
+local conn = registrarLimpeza(game:GetService("RunService").Heartbeat:Connect(function()
+	if not ativo or not script.Parent then
+		return
+	end
+	-- lógica leve aqui
+end))
+
+-- 3. Para loops (while / task.spawn): sempre verifique se ainda está ativo e se o script existe:
+task.spawn(function()
+	while ativo and script and script.Parent do
+		task.wait(1)
+		if not ativo or not script or not script.Parent then
+			break
+		end
+		-- ação periódica aqui
+	end
+end)
+
+-- 4. Escuta o sinal do painel quando clicar em DELETAR:
+shared.NexusSignals = shared.NexusSignals or {}
+local sinal = shared.NexusSignals["DeleteSignal_" .. NOME_DONO]
+if sinal and sinal:IsA("BindableEvent") then
+	sinal.Event:Once(function()
+		ativo = false
+	end)
+end
+mas nao substitua funções do codigo requisitado pelo jogador.
 """
 
 GEMINI_SYSTEM_INSTRUCTION = os.getenv(
