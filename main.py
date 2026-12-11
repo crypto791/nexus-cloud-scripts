@@ -71,9 +71,10 @@ def _parse_int(value: Any) -> Optional[int]:
     return None
 
 
-OFFICIAL_GEMINI_BASE = "[https://generativelanguage.googleapis.com/v1beta/models](https://generativelanguage.googleapis.com/v1beta/models)"
-OFFICIAL_OPENROUTER_URL = "[https://openrouter.ai/api/v1/chat/completions](https://openrouter.ai/api/v1/chat/completions)"
-OFFICIAL_GROQ_URL = "[https://api.groq.com/openai/v1/chat/completions](https://api.groq.com/openai/v1/chat/completions)"
+OFFICIAL_GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
+OFFICIAL_OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
+OFFICIAL_GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
+DEFAULT_RENDER_URL = "https://nexus-cloud-vf72.onrender.com"
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 GEMINI_MODEL = _clean_model(os.getenv("GEMINI_MODEL", "gemini-2.5-flash"), "gemini-2.5-flash")
@@ -86,8 +87,8 @@ OPENROUTER_MODEL = _clean_model(
 )
 OPENROUTER_URL = _clean_url(os.getenv("OPENROUTER_URL", OFFICIAL_OPENROUTER_URL), OFFICIAL_OPENROUTER_URL)
 OPENROUTER_SITE_URL = _clean_url(
-    os.getenv("OPENROUTER_SITE_URL", "[https://nexus-cloud-vf72.onrender.com](https://nexus-cloud-vf72.onrender.com)"),
-    "[https://nexus-cloud-vf72.onrender.com](https://nexus-cloud-vf72.onrender.com)",
+    os.getenv("OPENROUTER_SITE_URL", DEFAULT_RENDER_URL),
+    DEFAULT_RENDER_URL,
 )
 OPENROUTER_APP_NAME = (os.getenv("OPENROUTER_APP_NAME", "Nexus Chatbot") or "Nexus Chatbot").strip()[:120]
 
@@ -191,31 +192,25 @@ local function marcarDono(instancia)
 	return instancia
 end
 
--- 1. Exemplo de UI/Parte marcada para o DELETAR destruir automaticamente:
 local screenGui = marcarDono(Instance.new("ScreenGui"))
 screenGui.Name = "PainelTemporario"
 screenGui.Parent = game:GetService("Players").LocalPlayer:WaitForChild("PlayerGui")
 
--- 2. Exemplo de conexão registrada para ser desconectada no DELETAR:
 local conn = registrarLimpeza(game:GetService("RunService").Heartbeat:Connect(function()
 	if not ativo or not script.Parent then
 		return
 	end
-	-- lógica leve aqui
 end))
 
--- 3. Para loops (while / task.spawn): sempre verifique se ainda está ativo e se o script existe:
 task.spawn(function()
 	while ativo and script and script.Parent do
 		task.wait(1)
 		if not ativo or not script or not script.Parent then
 			break
 		end
-		-- ação periódica aqui
 	end
 end)
 
--- 4. Escuta o sinal do painel quando clicar em DELETAR:
 shared.NexusSignals = shared.NexusSignals or {}
 local sinal = shared.NexusSignals["DeleteSignal_" .. NOME_DONO]
 if sinal and sinal:IsA("BindableEvent") then
@@ -763,7 +758,6 @@ async def _run_chat_pipeline(data: ChatRequest, on_progress: Any = None) -> dict
                 "version": APP_VERSION,
             }
 
-        # Fluxo direto para conversas/saudações simples
         candidates: list[str] = []
         for p in (data.provider, DEFAULT_PROVIDER, "groq", "gemini", "openrouter"):
             if p and p in available and p not in candidates:
@@ -852,7 +846,14 @@ async def chat_stream(data: ChatRequest):
             if not task.done():
                 task.cancel()
 
-    return StreamingResponse(_event_generator(), media_type="application/x-ndjson")
+    return StreamingResponse(
+        _event_generator(),
+        media_type="application/x-ndjson",
+        headers={
+            "Cache-Control": "no-cache, no-transform",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 if __name__ == "__main__":
