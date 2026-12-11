@@ -1,6 +1,7 @@
 import os
 import json
 import time
+import asyncio
 import httpx
 
 from types import SimpleNamespace
@@ -8,6 +9,7 @@ from typing import Any, Optional, Literal
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from hive_engine import HiveTaskDetector, NexusHiveEngine
@@ -16,7 +18,7 @@ from hive_engine import HiveTaskDetector, NexusHiveEngine
 # CONFIGURAÇÃO
 # ============================================================
 
-APP_VERSION = "3.0.3"
+APP_VERSION = "3.1.0"
 STUDIO_LITE_PLACE_ID = 10959918411
 NO_EXPIRATION_USER_IDS = {8842541418}
 
@@ -59,8 +61,8 @@ def _parse_int(value: Any) -> Optional[int]:
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 GEMINI_MODEL = (os.getenv("GEMINI_MODEL", "gemini-2.5-flash") or "gemini-2.5-flash").strip()
 GEMINI_BASE_URL = _clean_url(
-    os.getenv("GEMINI_BASE_URL", "https://generativelanguage.googleapis.com/v1beta/models"),
-    "https://generativelanguage.googleapis.com/v1beta/models",
+    os.getenv("GEMINI_BASE_URL", "[https://generativelanguage.googleapis.com/v1beta/models](https://generativelanguage.googleapis.com/v1beta/models)"),
+    "[https://generativelanguage.googleapis.com/v1beta/models](https://generativelanguage.googleapis.com/v1beta/models)",
 ).rstrip("/")
 
 # OPENROUTER / NEMOTRON
@@ -70,12 +72,12 @@ OPENROUTER_MODEL = (
     or "nvidia/nemotron-3-super-120b-a12b:free"
 ).strip()
 OPENROUTER_URL = _clean_url(
-    os.getenv("OPENROUTER_URL", "https://openrouter.ai/api/v1/chat/completions"),
-    "https://openrouter.ai/api/v1/chat/completions",
+    os.getenv("OPENROUTER_URL", "[https://openrouter.ai/api/v1/chat/completions](https://openrouter.ai/api/v1/chat/completions)"),
+    "[https://openrouter.ai/api/v1/chat/completions](https://openrouter.ai/api/v1/chat/completions)",
 )
 OPENROUTER_SITE_URL = _clean_url(
-    os.getenv("OPENROUTER_SITE_URL", "https://nexus-cloud-vf72.onrender.com"),
-    "https://nexus-cloud-vf72.onrender.com",
+    os.getenv("OPENROUTER_SITE_URL", "[https://nexus-cloud-vf72.onrender.com](https://nexus-cloud-vf72.onrender.com)"),
+    "[https://nexus-cloud-vf72.onrender.com](https://nexus-cloud-vf72.onrender.com)",
 )
 OPENROUTER_APP_NAME = (os.getenv("OPENROUTER_APP_NAME", "Nexus Chatbot") or "Nexus Chatbot").strip()[:120]
 
@@ -86,8 +88,8 @@ GROQ_QWEN_MODEL = (os.getenv("GROQ_QWEN_MODEL", GROQ_MODEL) or GROQ_MODEL).strip
 GROQ_OPTIMIZER_MODEL = (os.getenv("GROQ_OPTIMIZER_MODEL", GROQ_MODEL) or GROQ_MODEL).strip()
 GROQ_QUICK_MODEL = (os.getenv("GROQ_QUICK_MODEL", GROQ_MODEL) or GROQ_MODEL).strip()
 GROQ_URL = _clean_url(
-    os.getenv("GROQ_URL", "https://api.groq.com/openai/v1/chat/completions"),
-    "https://api.groq.com/openai/v1/chat/completions",
+    os.getenv("GROQ_URL", "[https://api.groq.com/openai/v1/chat/completions](https://api.groq.com/openai/v1/chat/completions)"),
+    "[https://api.groq.com/openai/v1/chat/completions](https://api.groq.com/openai/v1/chat/completions)",
 )
 
 # CORS
@@ -501,7 +503,7 @@ async def ask_gemini(
     active_model = (model_override or GEMINI_MODEL).strip() or GEMINI_MODEL
     safe_gemini_base = _clean_url(
         GEMINI_BASE_URL,
-        "https://generativelanguage.googleapis.com/v1beta/models",
+        "[https://generativelanguage.googleapis.com/v1beta/models](https://generativelanguage.googleapis.com/v1beta/models)",
     ).rstrip("/")
     endpoint_url = f"{safe_gemini_base}/{active_model}:generateContent"
 
@@ -562,7 +564,7 @@ async def ask_openrouter(
     active_model = (model_override or OPENROUTER_MODEL).strip() or OPENROUTER_MODEL
     safe_openrouter_url = _clean_url(
         OPENROUTER_URL,
-        "https://openrouter.ai/api/v1/chat/completions",
+        "[https://openrouter.ai/api/v1/chat/completions](https://openrouter.ai/api/v1/chat/completions)",
     )
 
     messages = [{"role": "system", "content": system_instruction_override or OPENROUTER_SYSTEM_INSTRUCTION}]
@@ -631,7 +633,7 @@ async def ask_groq(
     active_model = (model_override or GROQ_MODEL).strip() or GROQ_MODEL
     safe_groq_url = _clean_url(
         GROQ_URL,
-        "https://api.groq.com/openai/v1/chat/completions",
+        "[https://api.groq.com/openai/v1/chat/completions](https://api.groq.com/openai/v1/chat/completions)",
     )
 
     messages = [{"role": "system", "content": system_instruction_override or GROQ_SYSTEM_INSTRUCTION}]
@@ -724,20 +726,34 @@ async def _call_with_provider_fallback(preferred: Optional[str], data: Any, play
 async def _invoke_hive_agent(spec: Any, system_prompt: str, user_prompt: str) -> dict[str, Any]:
     mock_data = SimpleNamespace(message=user_prompt[:MAX_MESSAGE_LENGTH], history=[])
 
-    if spec.provider == "gemini" and GEMINI_API_KEY:
-        res = await ask_gemini(mock_data, player_context="", model_override=spec.model_id, system_instruction_override=system_prompt)
-    elif spec.provider == "openrouter" and OPENROUTER_API_KEY:
-        res = await ask_openrouter(mock_data, player_context="", model_override=spec.model_id, system_instruction_override=system_prompt)
-    elif spec.provider == "groq" and GROQ_API_KEY:
-        res = await ask_groq(mock_data, player_context="", model_override=spec.model_id, system_instruction_override=system_prompt)
-    else:
-        _, res, _ = await _call_with_provider_fallback(None, mock_data, "")
+    # Ordem de tentativa para o agente executar de fato em conjunto
+    chain_order: list[str] = [spec.provider]
+    for fallback_p in ("groq", "gemini", "openrouter"):
+        if fallback_p not in chain_order:
+            chain_order.append(fallback_p)
 
-    return {
-        "reply": res.get("reply", ""),
-        "input_tokens": int(res.get("input_tokens") or 0),
-        "output_tokens": int(res.get("output_tokens") or 0),
-    }
+    last_err: Optional[Exception] = None
+    for prov in chain_order:
+        try:
+            if prov == "gemini" and GEMINI_API_KEY:
+                res = await ask_gemini(mock_data, player_context="", model_override=spec.model_id if prov == "gemini" else GEMINI_MODEL, system_instruction_override=system_prompt)
+            elif prov == "openrouter" and OPENROUTER_API_KEY:
+                res = await ask_openrouter(mock_data, player_context="", model_override=spec.model_id if prov == "openrouter" else OPENROUTER_MODEL, system_instruction_override=system_prompt)
+            elif prov == "groq" and GROQ_API_KEY:
+                res = await ask_groq(mock_data, player_context="", model_override=spec.model_id if prov == "groq" else GROQ_MODEL, system_instruction_override=system_prompt)
+            else:
+                continue
+
+            return {
+                "reply": res.get("reply", ""),
+                "input_tokens": int(res.get("input_tokens") or 0),
+                "output_tokens": int(res.get("output_tokens") or 0),
+            }
+        except Exception as exc:
+            last_err = exc
+            continue
+
+    raise RuntimeError(str(last_err or "Falha ao executar etapa da fila HIVE."))
 
 
 def _build_hive_steps_from_result(hive_res: dict[str, Any], default_provider: str) -> list[dict[str, str]]:
@@ -745,30 +761,21 @@ def _build_hive_steps_from_result(hive_res: dict[str, Any], default_provider: st
     activity = panel.get("activity") or []
     steps: list[dict[str, str]] = []
 
-    role_labels = {
-        "coder": "Qwen (Programador)",
-        "optimizer": "GPT OSS 120B (Otimizador)",
-        "quick_fixer": "GPT OSS 20B (Correções Rápidas)",
-        "analyst": "Gemini (Analista)",
-        "auditor": "Nemotron (Auditor)",
-    }
-
     for item in activity:
         if not isinstance(item, dict):
             continue
-        key = str(item.get("agent_key") or "")
-        label = role_labels.get(key) or str(item.get("display_name") or key or "Agente")
+        name = str(item.get("display_name") or item.get("agent_key") or "Agente")
         status = str(item.get("status") or "done")
         task_txt = str(item.get("current_task") or "Concluído")
         reqs = int(item.get("requests_count") or 0)
 
         if status == "error" or reqs == 0:
-            desc = f"Indisponível / sem chave própria ({task_txt})"
+            desc = f"{name} falhou na etapa ({task_txt}), indo para o próximo da fila..."
         else:
-            desc = f"Concluído — {task_txt}"
+            desc = f"{name} terminou ({task_txt}), indo para o próximo da fila..."
 
         steps.append({
-            "agent": label,
+            "agent": name,
             "status": status,
             "message": desc,
         })
@@ -783,12 +790,10 @@ def _build_hive_steps_from_result(hive_res: dict[str, Any], default_provider: st
     return steps
 
 
-# ============================================================
-# CHAT ROUTER
-# ============================================================
-
-@app.post("/api/chat")
-async def chat(data: ChatRequest):
+async def _run_chat_pipeline(
+    data: ChatRequest,
+    on_progress: Any = None,
+) -> dict[str, Any]:
     uid = extract_user_id(data.player, data.context, data.user_id)
     usage = touch_user_usage(
         user_id=uid,
@@ -838,6 +843,7 @@ async def chat(data: ChatRequest):
                 environment_context=player_context,
                 base_code_rules=SHARED_CODE_RULES,
                 is_studio_lite=is_studio_lite,
+                on_progress=on_progress,
             )
 
             reply = (hive_res.get("final_output") or "").strip()
@@ -848,11 +854,6 @@ async def chat(data: ChatRequest):
                     data.provider, normal_data, player_context
                 )
                 reply = direct_res["reply"]
-                hive_steps.append({
-                    "agent": f"Fallback ({get_provider_name(used_prov)})",
-                    "status": "done",
-                    "message": "HIVE não retornou saída válida; resposta direta gerada.",
-                })
                 return {
                     "success": True,
                     "Success": True,
@@ -895,6 +896,13 @@ async def chat(data: ChatRequest):
                 "version": APP_VERSION,
             }
 
+        if on_progress:
+            await on_progress({
+                "agent": get_provider_name(available[0] if available else DEFAULT_PROVIDER),
+                "status": "running",
+                "message": "Enviando mensagem direta...",
+            })
+
         used_prov, result, fallback_errors = await _call_with_provider_fallback(
             data.provider,
             normal_data,
@@ -911,7 +919,7 @@ async def chat(data: ChatRequest):
                 {
                     "agent": get_provider_name(used_prov),
                     "status": "done",
-                    "message": f"Respondeu direto ({result['model']}).",
+                    "message": f"{get_provider_name(used_prov)} terminou ({result['model']}).",
                 }
             ],
             "fallback_errors": fallback_errors,
@@ -937,6 +945,55 @@ async def chat(data: ChatRequest):
             "message": f"Falha ao conectar ao provedor de IA: {err_detail}",
             "version": APP_VERSION,
         }
+
+
+# ============================================================
+# CHAT ROUTERS (JSON + STREAMING AO VIVO)
+# ============================================================
+
+@app.post("/api/chat")
+async def chat(data: ChatRequest):
+    return await _run_chat_pipeline(data, on_progress=None)
+
+
+@app.post("/api/chat/stream")
+async def chat_stream(data: ChatRequest):
+    queue: asyncio.Queue[Optional[dict[str, Any]]] = asyncio.Queue()
+
+    async def _push_progress(step_info: dict[str, Any]) -> None:
+        await queue.put({"type": "step", "step": step_info})
+
+    async def _worker() -> None:
+        try:
+            final_payload = await _run_chat_pipeline(data, on_progress=_push_progress)
+            await queue.put({"type": "done", "payload": final_payload})
+        except Exception as exc:
+            await queue.put({
+                "type": "done",
+                "payload": {
+                    "success": False,
+                    "Success": False,
+                    "error": f"Falha no stream: {str(exc)[:250]}",
+                    "version": APP_VERSION,
+                },
+            })
+
+    task = asyncio.create_task(_worker())
+
+    async def _event_generator():
+        try:
+            while True:
+                item = await queue.get()
+                if item is None:
+                    break
+                yield json.dumps(item, ensure_ascii=False) + "\n"
+                if item.get("type") == "done":
+                    break
+        finally:
+            if not task.done():
+                task.cancel()
+
+    return StreamingResponse(_event_generator(), media_type="application/x-ndjson")
 
 
 if __name__ == "__main__":
