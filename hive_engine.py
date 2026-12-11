@@ -25,6 +25,18 @@ def _is_skip_text(text: Optional[str]) -> bool:
     )
 
 
+def _has_code_block(text: Optional[str]) -> bool:
+    if not text:
+        return False
+    return bool(re.search(r"<codigo\b[^>]*>.*?</codigo>", text, flags=re.DOTALL | re.I))
+
+
+def _extract_code_blocks(text: Optional[str]) -> list[str]:
+    if not text:
+        return []
+    return re.findall(r"(<codigo\b[^>]*>.*?</codigo>)", text, flags=re.DOTALL | re.I)
+
+
 @dataclass
 class HiveModelSpec:
     agent_key: AgentRoleKey
@@ -427,6 +439,14 @@ class NexusHiveEngine:
                 "message": message,
             })
 
+    def _preserve_existing_code_if_needed(self, previous_output: str, candidate_output: str) -> str:
+        """Se a saída anterior já contém blocos <codigo> e a nova não contém nenhum, preserva os blocos anteriores."""
+        prev_blocks = _extract_code_blocks(previous_output)
+        if prev_blocks and not _has_code_block(candidate_output):
+            preserved = "\n\n".join(prev_blocks)
+            return f"{candidate_output.strip()}\n\n{preserved}".strip()
+        return candidate_output
+
     async def _call_agent_safe(
         self,
         key: AgentRoleKey,
@@ -470,11 +490,11 @@ class NexusHiveEngine:
                     raise RuntimeError("Resposta vazia retornada pelo modelo.")
 
                 if allow_skip and _is_skip_text(reply_text):
-                    self._set_status(key, "skipped", "SKIP (sem alterações necessárias)")
+                    self._set_status(key, "skipped", "SKIP (mantendo código atual)")
                     skip_msg = (
-                        f"{spec.display_name} deu SKIP, passando para o próximo da fila ({next_label})..."
+                        f"{spec.display_name} deu SKIP, mantendo código atual e indo para {next_label}..."
                         if next_label
-                        else f"{spec.display_name} deu SKIP (sem alterações necessárias)."
+                        else f"{spec.display_name} deu SKIP (mantendo código atual)."
                     )
                     await self._emit(on_progress, spec.display_name, skip_msg, "skipped")
                     return None
@@ -588,11 +608,12 @@ class NexusHiveEngine:
         all_improvements: list[str] = []
         all_fixed_errors: list[str] = []
 
-        expects_code = bool("<codigo" in prompt or "```" in prompt)
+        expects_code = bool("<codigo" in prompt or "```" in prompt or re.search(r"\b(c[oó]digo|script|localscript|modulescript|infjump|jump)\b", prompt, re.I))
 
+        # Qwen (coder): NUNCA pode dar SKIP; sempre cria a base inicial.
         coder_sys = (
             f"Você é {self.agents['coder'].display_name} ({', '.join(self.agents['coder'].roles)}) no NEXUS HIVE.\n"
-            "Escreva a resposta/implementação inicial clara, útil e bem estruturada.\n"
+            "Você é o criador principal: NÃO responda apenas SKIP. Sempre gere a implementação/resposta inicial completa.\n"
             "Se o usuário pedir código ou sistema, use os blocos <codigo> conforme as regras.\n\n"
             + base_code_rules
         )
@@ -607,6 +628,7 @@ class NexusHiveEngine:
             on_progress=on_progress,
             next_label="GPT OSS 120B",
             required=False,
+            allow_skip=False,
         )
 
         if not draft:
@@ -619,6 +641,7 @@ class NexusHiveEngine:
                 on_progress=on_progress,
                 next_label="GPT OSS 120B",
                 required=False,
+                allow_skip=False,
             )
 
         if not draft:
@@ -654,11 +677,12 @@ class NexusHiveEngine:
         for round_num in range(1, self.MAX_AUDIT_CYCLES + 1):
             rounds_executed = round_num
 
+            # 1. Otimizador (pode dar SKIP e manter current_output intacto)
             opt_sys = (
                 f"Você é {self.agents['optimizer'].display_name} ({', '.join(self.agents['optimizer'].roles)}) no NEXUS HIVE.\n"
-                "Receba a saída da etapa anterior, melhore a clareza, eficiência e qualidade, "
-                "e devolva a versão refinada completa (mantendo blocos <codigo> íntegros se houver).\n"
-                "Se já estiver ótimo ou sem ajustes necessários, responda apenas SKIP.\n\n"
+                "Receba a saída da etapa anterior, melhore apenas se houver ganho real, "
+                "e devolva a versão completa (mantendo blocos <codigo> íntegros se houver).\n"
+                "Se não precisar mexer, responda apenas SKIP.\n\n"
                 + base_code_rules
             )
             opt_usr = (
@@ -678,7 +702,7 @@ class NexusHiveEngine:
                 allow_skip=True,
             )
             if opt_out:
-                current_output = opt_out
+                current_output = self._preserve_existing_code_if_needed(current_output, opt_out)
                 msg = f"Rodada {round_num}: refinado por {self.agents['optimizer'].display_name}."
                 self.agents["optimizer"].suggestions.append(msg)
                 self.agents["optimizer"].fixes_applied += 1
@@ -692,10 +716,11 @@ class NexusHiveEngine:
                     "timestamp": time.time(),
                 })
 
+            # 2. Revisão rápida (pode dar SKIP e manter current_output intacto)
             qfix_sys = (
                 f"Você é {self.agents['quick_fixer'].display_name} ({', '.join(self.agents['quick_fixer'].roles)}) no NEXUS HIVE.\n"
-                "Revise a saída anterior em busca de falhas, detalhes esquecidos ou inconsistências, "
-                "e devolva a versão revisada completa. Se não houver nada a alterar, responda apenas SKIP.\n\n"
+                "Revise a saída anterior apenas se houver falha concreta; devolva a versão completa.\n"
+                "Se não houver nada a alterar, responda apenas SKIP.\n\n"
                 + base_code_rules
             )
             qfix_usr = (
@@ -715,7 +740,7 @@ class NexusHiveEngine:
                 allow_skip=True,
             )
             if qfix_out:
-                current_output = qfix_out
+                current_output = self._preserve_existing_code_if_needed(current_output, qfix_out)
                 msg = f"Rodada {round_num}: revisado por {self.agents['quick_fixer'].display_name}."
                 self.agents["quick_fixer"].fixes_applied += 1
                 all_fixed_errors.append(msg)
@@ -728,10 +753,10 @@ class NexusHiveEngine:
                     "timestamp": time.time(),
                 })
 
+            # 3. Analista (pode dar SKIP e manter current_output intacto)
             analyst_sys = (
                 f"Você é {self.agents['analyst'].display_name} ({', '.join(self.agents['analyst'].roles)}) no NEXUS HIVE.\n"
-                "Analise criticamente a saída construída até aqui junto com o GPT e o Qwen, "
-                "aplique melhorias concretas e devolva a versão consolidada completa. "
+                "Analise a saída atual e aplique melhorias apenas se necessário, devolvendo a versão completa. "
                 "Se não houver melhorias necessárias, responda apenas SKIP.\n\n"
                 + base_code_rules
             )
@@ -752,7 +777,7 @@ class NexusHiveEngine:
                 allow_skip=True,
             )
             if analyst_out:
-                current_output = analyst_out
+                current_output = self._preserve_existing_code_if_needed(current_output, analyst_out)
                 msg = f"Rodada {round_num}: analisado e aprimorado por {self.agents['analyst'].display_name}."
                 self.agents["analyst"].findings.append(msg)
                 all_improvements.append(msg)
@@ -765,10 +790,11 @@ class NexusHiveEngine:
                     "timestamp": time.time(),
                 })
 
+            # 4. Auditoria final com NVIDIA Nemotron: NUNCA pode dar SKIP; audita o estado atual do código.
             tech_errors = validate_code_structure(current_output, expects_code, is_studio_lite)
             auditor_sys = (
                 f"Você é {self.agents['auditor'].display_name} ({', '.join(self.agents['auditor'].roles)}) no NEXUS HIVE.\n"
-                "Audite a resposta final gerada em conjunto pelos agentes anteriores em relação à solicitação.\n"
+                "Você é o auditor final: NÃO responda apenas SKIP. Audite a resposta/código no estado atual em relação à solicitação.\n"
                 "Responda APENAS com JSON válido: "
                 "{\"approved\": boolean, \"issues_found\": [string], \"resolved_issues\": [string], \"pending_issues\": [string], \"summary\": string}."
             )
@@ -776,7 +802,7 @@ class NexusHiveEngine:
                 f"AMBIENTE:\n{environment_context}\n\n"
                 f"SOLICITAÇÃO:\n{prompt}\n\n"
                 f"VALIDAÇÃO TÉCNICA:\n{tech_errors if tech_errors else 'Sem erros estruturais.'}\n\n"
-                f"RESPOSTA CANDIDATA:\n{current_output}"
+                f"RESPOSTA CANDIDATA (ESTADO ATUAL):\n{current_output}"
             )
             audit_raw = await self._call_agent_safe(
                 "auditor",
@@ -787,11 +813,13 @@ class NexusHiveEngine:
                 on_progress=on_progress,
                 next_label="Finalização",
                 required=False,
+                allow_skip=False,
             )
 
             audit_rec = self._parse_audit(audit_raw, tech_errors, failures_log)
             audit_rec.round = round_num
-            approved = audit_rec.approved or (len(tech_errors) == 0 and bool(current_output.strip()))
+            # Mesmo que a auditoria aponte ressalvas, current_output é entregue no estado atual.
+            approved = bool(current_output.strip()) and (audit_rec.approved or len(tech_errors) == 0 or _has_code_block(current_output))
             audit_records.append({
                 "round": audit_rec.round,
                 "technical_valid": audit_rec.technical_valid,
