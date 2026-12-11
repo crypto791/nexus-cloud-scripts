@@ -1,4 +1,5 @@
 import os
+import re
 import json
 import time
 import asyncio
@@ -13,7 +14,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
-APP_VERSION = "3.4.0"
+APP_VERSION = "3.5.0"
 STUDIO_LITE_PLACE_ID = 10959918411
 NO_EXPIRATION_USER_IDS = {8842541418}
 
@@ -160,6 +161,10 @@ REGRAS GERAIS:
 - A mensagem fora dos blocos deve ter no máximo 20 linhas.
 - O código não pode ser citado na conversa fora do bloco <codigo>.
 
+REGRA DE SKIP E FOCO DO PEDIDO:
+- Se não houver erro para corrigir e o código/resposta atual já atender bem ao pedido sem necessidade de mexer, você PODE responder apenas SKIP (ou [SKIP]) para passar o código adiante sem alterações forçadas.
+- Quando o pedido for visual/estético ("bonito", "mais bonito", "embelezar", "visual", "design", "ui", "painel"), foque em embelezar o visual e não tente caçar "bugs" imaginários no que já funciona.
+
 EXCLUSÃO DE CÓDIGOS (QUANDO acao="injetar"):
 Quando acao="injetar", inclua: local NOME_DONO = script and script.Name or "MeuCodigo"
 shared._NexusDeleteCleanups = shared._NexusDeleteCleanups or {}
@@ -230,6 +235,21 @@ GROQ_SYSTEM_INSTRUCTION = os.getenv(
 )
 
 USAGE_MEMORY: dict[str, dict[str, Any]] = {}
+
+
+def _is_beautify_request(text: str) -> bool:
+    return bool(
+        re.search(
+            r"\b(bonit[oa]|mais bonit[oa]|embelez\w*|lind[oa]|est[eé]tic\w*|visual|design|layout|modern\w*|caprich\w*|polid\w*)\b",
+            text or "",
+            re.I,
+        )
+    )
+
+
+def _is_skip_reply(reply_text: str) -> bool:
+    cleaned = (reply_text or "").strip().strip("`").strip()
+    return bool(re.match(r"^\[?\s*(SKIP|NO_CHANGE|SEM_ALTERACAO|SEM_ALTERAÇÃO|NADA_A_ALTERAR)\s*\]?$", cleaned, re.I))
 
 
 def extract_user_id(player: Any, context: Any, explicit_user_id: Optional[int] = None) -> Optional[int]:
@@ -577,6 +597,13 @@ async def _run_relay_on_negative_feedback(
     current_draft = ""
     last_provider = available[0]
     last_res: dict[str, Any] = {"reply": "", "model": "", "finish_reason": None}
+    beautify_mode = _is_beautify_request(data.message)
+    handoff_note = (
+        "Nota para a próxima IA: o jogador pediu para embelezar/deixar o painel mais bonito. "
+        "Foque no visual e não tente caçar erros onde não há; se já estiver ótimo, responda apenas SKIP."
+        if beautify_mode
+        else "Nota para a próxima IA: se não houver erro ou melhoria necessária, responda apenas SKIP para passar adiante."
+    )
 
     relay_order = [p for p in ("groq", "gemini", "openrouter") if p in available]
     if not relay_order:
@@ -585,30 +612,42 @@ async def _run_relay_on_negative_feedback(
     for idx, prov in enumerate(relay_order):
         prov_label = get_provider_name(prov)
         step_msg = (
-            f"{prov_label} assumiu para refazer o código após crítica..."
+            f"{prov_label} assumiu após crítica ({handoff_note})..."
             if idx == 0
-            else f"{prov_label} entrou no revezamento para melhorar o código..."
+            else f"{prov_label} entrou no revezamento ({handoff_note})..."
         )
         steps.append({"agent": prov_label, "status": "running", "message": step_msg})
         if on_progress:
             await on_progress({"agent": prov_label, "status": "running", "message": step_msg})
 
         relay_prompt = (
-            f"O jogador disse que o código anterior ficou ruim ou com problema: '{data.message}'.\n"
-            f"Rascunho/código anterior para corrigir e melhorar:\n{current_draft or '(veja o histórico anterior)'}\n\n"
-            "Entregue uma versão corrigida, mais limpa e funcional seguindo as regras."
+            f"Mensagem do jogador: '{data.message}'.\n"
+            f"{handoff_note}\n"
+            f"Código/resposta atual:\n{current_draft or '(veja o histórico anterior)'}\n\n"
+            "Se não precisar alterar nada (sem erros ou já bonito o bastante), responda exatamente: SKIP.\n"
+            "Caso contrário, devolva a versão atualizada completa seguindo as regras."
         )
         relay_data = SimpleNamespace(message=relay_prompt, history=data.history)
 
         try:
             res = await _call_single_provider(prov, relay_data, player_context)
-            current_draft = res["reply"]
-            last_provider = prov
-            last_res = res
-            done_msg = f"{prov_label} enviou sua versão corrigida."
-            steps.append({"agent": prov_label, "status": "done", "message": done_msg})
-            if on_progress:
-                await on_progress({"agent": prov_label, "status": "done", "message": done_msg})
+            candidate_reply = (res.get("reply") or "").strip()
+
+            if _is_skip_reply(candidate_reply) and current_draft.strip():
+                skip_msg = f"{prov_label} deu SKIP (nada a alterar), mantendo a versão atual e passando adiante."
+                steps.append({"agent": prov_label, "status": "skipped", "message": skip_msg})
+                if on_progress:
+                    await on_progress({"agent": prov_label, "status": "skipped", "message": skip_msg})
+                continue
+
+            if not _is_skip_reply(candidate_reply):
+                current_draft = candidate_reply
+                last_provider = prov
+                last_res = res
+                done_msg = f"{prov_label} enviou sua versão."
+                steps.append({"agent": prov_label, "status": "done", "message": done_msg})
+                if on_progress:
+                    await on_progress({"agent": prov_label, "status": "done", "message": done_msg})
         except Exception as exc:
             err_txt = f"{prov}: {type(exc).__name__}: {str(exc)[:180]}"
             errors.append(err_txt)
@@ -662,8 +701,15 @@ async def _run_chat_pipeline(data: ChatRequest, on_progress: Any = None) -> dict
             "version": APP_VERSION,
         }
 
+    beautify_mode = _is_beautify_request(data.message)
+    effective_message = (
+        f"{data.message}\n\n[Nota: o jogador pediu para embelezar/deixar o painel mais bonito. "
+        "Foque no visual e não tente caçar erros onde não há; se não houver erro ou ajuste visual necessário, responda SKIP.]"
+        if beautify_mode
+        else data.message
+    )
+
     try:
-        # Se o jogador disse que ficou ruim/com erro, reveza entre as IAs disponíveis
         if bool(data.feedback_negative):
             used_prov, res, steps = await _run_relay_on_negative_feedback(
                 data, player_context, available, on_progress=on_progress
@@ -686,41 +732,91 @@ async def _run_chat_pipeline(data: ChatRequest, on_progress: Any = None) -> dict
                 "version": APP_VERSION,
             }
 
-        # Resposta direta por uma IA (com fallback para outras IAs se a principal falhar)
         candidates: list[str] = []
         for p in (data.provider, DEFAULT_PROVIDER, "groq", "gemini", "openrouter"):
             if p and p in available and p not in candidates:
                 candidates.append(p)
 
         errors: list[str] = []
-        for prov in candidates:
+        current_reply = ""
+        last_prov = candidates[0]
+        last_res: dict[str, Any] = {"reply": "", "model": "", "finish_reason": None}
+        steps: list[dict[str, str]] = []
+
+        for idx, prov in enumerate(candidates):
             prov_name = get_provider_name(prov)
+            handoff_text = (
+                "o jogador pediu para embelezar/deixar o painel mais bonito"
+                if beautify_mode
+                else "revisão/execução"
+            )
+            step_msg = (
+                f"{prov_name} respondendo ({handoff_text})..."
+                if idx == 0
+                else f"{prov_name} recebeu ({handoff_text}) — pode dar SKIP se não houver erro ou ajuste..."
+            )
             if on_progress:
-                await on_progress({"agent": prov_name, "status": "running", "message": f"{prov_name} respondendo..."})
+                await on_progress({"agent": prov_name, "status": "running", "message": step_msg})
+
+            step_msg_content = (
+                effective_message
+                if idx == 0
+                else (
+                    f"Pedido original: {data.message}\n"
+                    f"Nota: {handoff_text}.\n"
+                    f"Versão atual:\n{current_reply}\n\n"
+                    "Se não houver erro e já estiver bom/bonito o bastante, responda apenas SKIP. "
+                    "Se for embelezar ou melhorar sem quebrar nada, envie a versão completa."
+                )
+            )
+            step_data = SimpleNamespace(message=step_msg_content, history=data.history)
+
             try:
-                res = await _call_single_provider(prov, data, player_context)
-                reply = res["reply"]
-                return {
-                    "success": True,
-                    "Success": True,
-                    "mode": "normal",
-                    "hive_steps": [{"agent": prov_name, "status": "done", "message": f"{prov_name} respondeu."}],
-                    "reply": reply,
-                    "response": reply,
-                    "answer": reply,
-                    "provider": prov,
-                    "provider_name": prov_name,
-                    "model": res["model"],
-                    "finish_reason": res.get("finish_reason"),
-                    "no_expiration": usage["no_expiration"],
-                    "remaining_seconds": usage["remaining_seconds"],
-                    "expired": usage["expired"],
-                    "version": APP_VERSION,
-                }
+                res = await _call_single_provider(prov, step_data, player_context)
+                cand_text = (res.get("reply") or "").strip()
+
+                if idx > 0 and _is_skip_reply(cand_text) and current_reply.strip():
+                    skip_info = f"{prov_name} deu SKIP (sem erros/alterações necessárias), mantendo a versão atual."
+                    steps.append({"agent": prov_name, "status": "skipped", "message": skip_info})
+                    if on_progress:
+                        await on_progress({"agent": prov_name, "status": "skipped", "message": skip_info})
+                    continue
+
+                if cand_text and not _is_skip_reply(cand_text):
+                    current_reply = cand_text
+                    last_prov = prov
+                    last_res = res
+                    done_info = f"{prov_name} concluiu ({handoff_text})."
+                    steps.append({"agent": prov_name, "status": "done", "message": done_info})
+                    if on_progress:
+                        await on_progress({"agent": prov_name, "status": "done", "message": done_info})
+
+                    # Em pedidos normais diretos (não estéticos), a primeira IA que responde já entrega direto
+                    if not beautify_mode:
+                        break
             except Exception as exc:
                 errors.append(f"{prov}: {type(exc).__name__}: {str(exc)[:180]}")
 
-        raise RuntimeError(" | ".join(errors))
+        if not current_reply.strip():
+            raise RuntimeError(" | ".join(errors) if errors else "Nenhuma IA conseguiu responder.")
+
+        return {
+            "success": True,
+            "Success": True,
+            "mode": "beautify_chain" if beautify_mode else "normal",
+            "hive_steps": steps or [{"agent": get_provider_name(last_prov), "status": "done", "message": "Concluído."}],
+            "reply": current_reply,
+            "response": current_reply,
+            "answer": current_reply,
+            "provider": last_prov,
+            "provider_name": get_provider_name(last_prov),
+            "model": last_res.get("model", ""),
+            "finish_reason": last_res.get("finish_reason"),
+            "no_expiration": usage["no_expiration"],
+            "remaining_seconds": usage["remaining_seconds"],
+            "expired": usage["expired"],
+            "version": APP_VERSION,
+        }
 
     except Exception as exc:
         err_detail = str(exc)[:300]
