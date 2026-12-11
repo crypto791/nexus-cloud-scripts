@@ -16,7 +16,7 @@ from hive_engine import HiveTaskDetector, NexusHiveEngine
 # CONFIGURAÇÃO
 # ============================================================
 
-APP_VERSION = "3.0.1"
+APP_VERSION = "3.0.2"
 STUDIO_LITE_PLACE_ID = 10959918411
 NO_EXPIRATION_USER_IDS = {8842541418}
 
@@ -55,8 +55,8 @@ def _parse_int(value: Any) -> Optional[int]:
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 GEMINI_MODEL = (os.getenv("GEMINI_MODEL", "gemini-2.5-flash") or "gemini-2.5-flash").strip()
 GEMINI_BASE_URL = _clean_url(
-    os.getenv("GEMINI_BASE_URL", "https://generativelanguage.googleapis.com/v1beta/models"),
-    "https://generativelanguage.googleapis.com/v1beta/models",
+    os.getenv("GEMINI_BASE_URL", "[https://generativelanguage.googleapis.com/v1beta/models](https://generativelanguage.googleapis.com/v1beta/models)"),
+    "[https://generativelanguage.googleapis.com/v1beta/models](https://generativelanguage.googleapis.com/v1beta/models)",
 ).rstrip("/")
 
 # OPENROUTER / NEMOTRON
@@ -66,12 +66,12 @@ OPENROUTER_MODEL = (
     or "nvidia/nemotron-3-super-120b-a12b:free"
 ).strip()
 OPENROUTER_URL = _clean_url(
-    os.getenv("OPENROUTER_URL", "https://openrouter.ai/api/v1/chat/completions"),
-    "https://openrouter.ai/api/v1/chat/completions",
+    os.getenv("OPENROUTER_URL", "[https://openrouter.ai/api/v1/chat/completions](https://openrouter.ai/api/v1/chat/completions)"),
+    "[https://openrouter.ai/api/v1/chat/completions](https://openrouter.ai/api/v1/chat/completions)",
 )
 OPENROUTER_SITE_URL = _clean_url(
-    os.getenv("OPENROUTER_SITE_URL", "https://nexus-cloud-vf72.onrender.com"),
-    "https://nexus-cloud-vf72.onrender.com",
+    os.getenv("OPENROUTER_SITE_URL", "[https://nexus-cloud-vf72.onrender.com](https://nexus-cloud-vf72.onrender.com)"),
+    "[https://nexus-cloud-vf72.onrender.com](https://nexus-cloud-vf72.onrender.com)",
 )
 OPENROUTER_APP_NAME = (os.getenv("OPENROUTER_APP_NAME", "Nexus Chatbot") or "Nexus Chatbot").strip()[:120]
 
@@ -82,8 +82,8 @@ GROQ_QWEN_MODEL = (os.getenv("GROQ_QWEN_MODEL", GROQ_MODEL) or GROQ_MODEL).strip
 GROQ_OPTIMIZER_MODEL = (os.getenv("GROQ_OPTIMIZER_MODEL", GROQ_MODEL) or GROQ_MODEL).strip()
 GROQ_QUICK_MODEL = (os.getenv("GROQ_QUICK_MODEL", GROQ_MODEL) or GROQ_MODEL).strip()
 GROQ_URL = _clean_url(
-    os.getenv("GROQ_URL", "https://api.groq.com/openai/v1/chat/completions"),
-    "https://api.groq.com/openai/v1/chat/completions",
+    os.getenv("GROQ_URL", "[https://api.groq.com/openai/v1/chat/completions](https://api.groq.com/openai/v1/chat/completions)"),
+    "[https://api.groq.com/openai/v1/chat/completions](https://api.groq.com/openai/v1/chat/completions)",
 )
 
 # CORS
@@ -516,7 +516,7 @@ async def ask_gemini(
         },
     }
 
-    async with httpx.AsyncClient(timeout=75) as client:
+    async with httpx.AsyncClient(timeout=35) as client:
         response = await client.post(endpoint_url, params={"key": GEMINI_API_KEY}, json=payload)
 
     if response.status_code != 200:
@@ -577,7 +577,7 @@ async def ask_openrouter(
         "X-Title": OPENROUTER_APP_NAME,
     }
 
-    async with httpx.AsyncClient(timeout=90) as client:
+    async with httpx.AsyncClient(timeout=35) as client:
         response = await client.post(OPENROUTER_URL, headers=headers, json=payload)
 
     if response.status_code != 200:
@@ -639,7 +639,7 @@ async def ask_groq(
         "Content-Type": "application/json",
     }
 
-    async with httpx.AsyncClient(timeout=90) as client:
+    async with httpx.AsyncClient(timeout=35) as client:
         response = await client.post(GROQ_URL, headers=headers, json=payload)
 
     if response.status_code != 200:
@@ -722,6 +722,49 @@ async def _invoke_hive_agent(spec: Any, system_prompt: str, user_prompt: str) ->
     }
 
 
+def _build_hive_steps_from_result(hive_res: dict[str, Any], default_provider: str) -> list[dict[str, str]]:
+    panel = hive_res.get("control_panel") or {}
+    activity = panel.get("activity") or []
+    steps: list[dict[str, str]] = []
+
+    role_labels = {
+        "coder": "Qwen (Programador)",
+        "optimizer": "GPT OSS 120B (Otimizador)",
+        "quick_fixer": "GPT OSS 20B (Correções Rápidas)",
+        "analyst": "Gemini (Analista)",
+        "auditor": "Nemotron (Auditor)",
+    }
+
+    for item in activity:
+        if not isinstance(item, dict):
+            continue
+        key = str(item.get("agent_key") or "")
+        label = role_labels.get(key) or str(item.get("display_name") or key or "Agente")
+        status = str(item.get("status") or "done")
+        task_txt = str(item.get("current_task") or "Concluído")
+        reqs = int(item.get("requests_count") or 0)
+
+        if status == "error" or reqs == 0:
+            desc = f"Indisponível / sem chave própria ({task_txt})"
+        else:
+            desc = f"Concluído — {task_txt}"
+
+        steps.append({
+            "agent": label,
+            "status": status,
+            "message": desc,
+        })
+
+    if not steps:
+        steps.append({
+            "agent": get_provider_name(default_provider),
+            "status": "done",
+            "message": "Resposta gerada no pipeline HIVE.",
+        })
+
+    return steps
+
+
 # ============================================================
 # CHAT ROUTER
 # ============================================================
@@ -761,9 +804,10 @@ async def chat(data: ChatRequest):
 
     detection = HiveTaskDetector.detect(data.message)
     normal_data = SimpleNamespace(message=detection["prompt"], history=data.history)
+    available = get_available_providers()
 
     try:
-        if detection["mode"] == "hive" and len(get_available_providers()) >= 2:
+        if detection["mode"] == "hive" and len(available) >= 1:
             engine = NexusHiveEngine(
                 invoke_model_fn=_invoke_hive_agent,
                 default_groq_model=GROQ_MODEL,
@@ -778,20 +822,35 @@ async def chat(data: ChatRequest):
                 is_studio_lite=is_studio_lite,
             )
 
-            reply = hive_res["final_output"] or ""
-            if not reply.strip():
-                used_prov, direct_res, _ = await _call_with_provider_fallback(data.provider, normal_data, player_context)
+            reply = (hive_res.get("final_output") or "").strip()
+            hive_steps = _build_hive_steps_from_result(hive_res, available[0])
+
+            if not reply:
+                used_prov, direct_res, fallback_errors = await _call_with_provider_fallback(
+                    data.provider, normal_data, player_context
+                )
                 reply = direct_res["reply"]
+                hive_steps.append({
+                    "agent": f"Fallback ({get_provider_name(used_prov)})",
+                    "status": "done",
+                    "message": "HIVE não retornou saída válida; resposta direta gerada.",
+                })
                 return {
                     "success": True,
                     "Success": True,
                     "mode": "normal",
+                    "hive_reason": detection["reason"],
+                    "hive_steps": hive_steps,
+                    "fallback_errors": fallback_errors,
                     "reply": reply,
                     "response": reply,
                     "answer": reply,
                     "provider": used_prov,
                     "provider_name": get_provider_name(used_prov),
                     "model": direct_res["model"],
+                    "no_expiration": usage["no_expiration"],
+                    "remaining_seconds": usage["remaining_seconds"],
+                    "expired": usage["expired"],
                     "version": APP_VERSION,
                 }
 
@@ -804,6 +863,7 @@ async def chat(data: ChatRequest):
                 "hive_notice": hive_res["honest_notice"],
                 "improvements": hive_res["improvements"],
                 "fixed_errors": hive_res["fixed_errors"],
+                "hive_steps": hive_steps,
                 "hive_control_panel": hive_res["control_panel"],
                 "reply": reply,
                 "response": reply,
@@ -811,6 +871,9 @@ async def chat(data: ChatRequest):
                 "provider": "hive",
                 "provider_name": "NEXUS HIVE Multi-AI",
                 "model": f"hive:{OPENROUTER_MODEL}",
+                "no_expiration": usage["no_expiration"],
+                "remaining_seconds": usage["remaining_seconds"],
+                "expired": usage["expired"],
                 "version": APP_VERSION,
             }
 
@@ -826,6 +889,13 @@ async def chat(data: ChatRequest):
             "Success": True,
             "mode": "normal",
             "hive_reason": detection["reason"],
+            "hive_steps": [
+                {
+                    "agent": get_provider_name(used_prov),
+                    "status": "done",
+                    "message": f"Respondeu direto ({result['model']}).",
+                }
+            ],
             "fallback_errors": fallback_errors,
             "reply": reply,
             "response": reply,
