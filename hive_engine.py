@@ -128,11 +128,11 @@ class HiveTaskDetector:
 
 
 # ============================================================
-# 2. FILA E CONTROLE POR PROVEDOR (CLIENTE ÚNICO GROQ)
+# 2. FILA SEQUENCIAL E CONTROLE POR PROVEDOR
 # ============================================================
 
 class ProviderRateLimiter:
-    def __init__(self, min_interval_seconds: float = 0.35, max_retries: int = 3):
+    def __init__(self, min_interval_seconds: float = 0.25, max_retries: int = 2):
         self.min_interval = min_interval_seconds
         self.max_retries = max_retries
         self._lock = asyncio.Lock()
@@ -141,7 +141,7 @@ class ProviderRateLimiter:
     async def execute(
         self,
         coro_factory: Callable[[], Coroutine[Any, Any, dict[str, Any]]],
-        timeout_seconds: float = 100.0,
+        timeout_seconds: float = 45.0,
         failures_log: Optional[list[dict[str, Any]]] = None,
         label: str = "",
     ) -> dict[str, Any]:
@@ -161,7 +161,7 @@ class ProviderRateLimiter:
                 last_err = exc
                 msg = str(exc)
                 is_rate_limit = "429" in msg or "rate" in msg.lower() or "quota" in msg.lower()
-                backoff = (2.0 * attempt) + (3.0 if is_rate_limit else 0.0)
+                backoff = (1.2 * attempt) + (2.0 if is_rate_limit else 0.0)
 
                 if failures_log is not None:
                     failures_log.append({
@@ -339,11 +339,11 @@ def validate_code_structure(text: str, expects_code: bool, is_studio_lite: bool)
 
 
 # ============================================================
-# 5. ORQUESTRADOR NEXUS HIVE (EM MEMÓRIA POR EXECUÇÃO)
+# 5. ORQUESTRADOR NEXUS HIVE (FILA SEQUENCIAL POR EXECUÇÃO)
 # ============================================================
 
 class NexusHiveEngine:
-    MAX_AUDIT_CYCLES = 5
+    MAX_AUDIT_CYCLES = 2
 
     def __init__(
         self,
@@ -354,6 +354,8 @@ class NexusHiveEngine:
         role_overrides: Optional[dict[str, list[str]]] = None,
     ):
         self.invoke_model = invoke_model_fn
+        # Lock global de execução sequencial para evitar que chamadas se embolem
+        self._sequence_lock = asyncio.Lock()
 
         qwen_model = os.getenv("GROQ_QWEN_MODEL", default_groq_model).strip() or default_groq_model
         optimizer_model = os.getenv("GROQ_OPTIMIZER_MODEL", default_groq_model).strip() or default_groq_model
@@ -399,11 +401,10 @@ class NexusHiveEngine:
             ),
         }
 
-        # Fila e rate limiter compartilhados na Groq (1 chave para os 3 modelos Groq)
         self.limiters: dict[ProviderName, ProviderRateLimiter] = {
-            "groq": ProviderRateLimiter(min_interval_seconds=0.35, max_retries=3),
-            "gemini": ProviderRateLimiter(min_interval_seconds=0.30, max_retries=3),
-            "openrouter": ProviderRateLimiter(min_interval_seconds=0.50, max_retries=3),
+            "groq": ProviderRateLimiter(min_interval_seconds=0.25, max_retries=2),
+            "gemini": ProviderRateLimiter(min_interval_seconds=0.25, max_retries=2),
+            "openrouter": ProviderRateLimiter(min_interval_seconds=0.35, max_retries=2),
         }
 
     def _set_status(self, key: AgentRoleKey, status: AgentActivityStatus, task: str) -> None:
@@ -420,49 +421,46 @@ class NexusHiveEngine:
         failures_log: list[dict[str, Any]],
         required: bool = False,
     ) -> Optional[str]:
-        """
-        Executa um agente isolando falhas não obrigatórias para que um erro isolado
-        não derrube toda a colaboração do HIVE.
-        """
         spec = self.agents[key]
-        self._set_status(key, "running", task_label)
-        t0 = time.monotonic()
+        async with self._sequence_lock:
+            self._set_status(key, "running", task_label)
+            t0 = time.monotonic()
 
-        async def _run_once() -> dict[str, Any]:
-            return await self.invoke_model(spec, system_prompt, user_prompt)
+            async def _run_once() -> dict[str, Any]:
+                return await self.invoke_model(spec, system_prompt, user_prompt)
 
-        try:
-            res = await self.limiters[spec.provider].execute(
-                _run_once,
-                timeout_seconds=110.0,
-                failures_log=failures_log,
-                label=f"{spec.display_name} ({spec.model_id}) - {task_label}",
-            )
-            dt = time.monotonic() - t0
-            spec.elapsed_seconds += dt
-            spec.requests_count += 1
-            spec.input_tokens += int(res.get("input_tokens") or 0)
-            spec.output_tokens += int(res.get("output_tokens") or 0)
-            reply_text = str(res.get("reply") or "").strip()
-            if not reply_text:
-                raise RuntimeError("Resposta vazia retornada pelo modelo.")
-            self._set_status(key, "done", f"Concluído: {task_label}")
-            return reply_text
-        except Exception as exc:
-            dt = time.monotonic() - t0
-            spec.elapsed_seconds += dt
-            spec.requests_count += 1
-            self._set_status(key, "error", f"Falha: {task_label}")
-            failures_log.append({
-                "agent": spec.display_name,
-                "model": spec.model_id,
-                "task": task_label,
-                "error": str(exc)[:300],
-                "timestamp": time.time(),
-            })
-            if required:
-                raise
-            return None
+            try:
+                res = await self.limiters[spec.provider].execute(
+                    _run_once,
+                    timeout_seconds=45.0,
+                    failures_log=failures_log,
+                    label=f"{spec.display_name} ({spec.model_id}) - {task_label}",
+                )
+                dt = time.monotonic() - t0
+                spec.elapsed_seconds += dt
+                spec.requests_count += 1
+                spec.input_tokens += int(res.get("input_tokens") or 0)
+                spec.output_tokens += int(res.get("output_tokens") or 0)
+                reply_text = str(res.get("reply") or "").strip()
+                if not reply_text:
+                    raise RuntimeError("Resposta vazia retornada pelo modelo.")
+                self._set_status(key, "done", task_label)
+                return reply_text
+            except Exception as exc:
+                dt = time.monotonic() - t0
+                spec.elapsed_seconds += dt
+                spec.requests_count += 1
+                self._set_status(key, "error", f"Falha: {task_label}")
+                failures_log.append({
+                    "agent": spec.display_name,
+                    "model": spec.model_id,
+                    "task": task_label,
+                    "error": str(exc)[:300],
+                    "timestamp": time.time(),
+                })
+                if required:
+                    raise
+                return None
 
     def _parse_audit(
         self,
@@ -490,7 +488,6 @@ class NexusHiveEngine:
             found = [str(x) for x in (data.get("issues_found") or data.get("issuesFound") or [])]
             resolved = [str(x) for x in (data.get("resolved_issues") or data.get("resolvedIssues") or [])]
 
-            # Combina validação técnica determinística com o parecer do auditor IA
             all_found = list(dict.fromkeys(technical_errors + found))
             all_pending = list(dict.fromkeys(technical_errors + pending))
             approved = bool(data.get("approved")) and tech_ok and len(all_pending) == 0
@@ -550,12 +547,13 @@ class NexusHiveEngine:
             or "<codigo" in prompt
         )
 
-        for k in self.agents:
-            self._set_status(k, "waiting", "Na fila do HIVE")
+        self._set_status("coder", "waiting", "Na fila: próximo a criar o código")
+        self._set_status("optimizer", "waiting", "Esperando Qwen terminar para otimizar")
+        self._set_status("quick_fixer", "waiting", "Esperando otimização para correções rápidas")
+        self._set_status("analyst", "waiting", "Esperando análise da fila")
+        self._set_status("auditor", "waiting", "Esperando auditoria final")
 
-        # ------------------------------------------------------------
-        # ETAPA 1: PROGRAMADOR PRINCIPAL (Qwen 3.8 27B)
-        # ------------------------------------------------------------
+        # 1. PROGRAMADOR PRINCIPAL (Qwen 3.8 27B)
         coder_sys = (
             f"Você é {self.agents['coder'].display_name} ({', '.join(self.agents['coder'].roles)}) no NEXUS HIVE.\n"
             "Sua missão é escrever a implementação inicial completa, funcional e bem estruturada.\n"
@@ -569,7 +567,7 @@ class NexusHiveEngine:
                 "coder",
                 coder_sys,
                 coder_usr,
-                "Implementação inicial",
+                "Criou o código base",
                 failures_log,
                 required=True,
             )
@@ -604,15 +602,12 @@ class NexusHiveEngine:
         approved = False
         rounds_executed = 0
 
-        # ------------------------------------------------------------
-        # CICLOS DE COLABORAÇÃO, DEBATE E AUDITORIA (MÁX. 5 CICLOS)
-        # ------------------------------------------------------------
         for round_num in range(1, self.MAX_AUDIT_CYCLES + 1):
             rounds_executed = round_num
             round_improvements: list[str] = []
             round_fixes: list[str] = []
 
-            # ETAPA 2: OTIMIZAÇÃO E REFATORAÇÃO (GPT OSS 120B)
+            # 2. OTIMIZAÇÃO E REFATORAÇÃO (GPT OSS 120B)
             opt_parts = split_code_preserving_context(current_code)
             opt_outputs: list[str] = []
             opt_failed = False
@@ -630,7 +625,7 @@ class NexusHiveEngine:
                     "optimizer",
                     opt_sys,
                     opt_usr,
-                    f"Otimização rodada {round_num}{suffix}",
+                    f"Otimizou o código (rodada {round_num}{suffix})",
                     failures_log,
                     required=False,
                 )
@@ -667,7 +662,7 @@ class NexusHiveEngine:
             else:
                 optimized_code = current_code
 
-            # ETAPA 3: CORREÇÕES RÁPIDAS (GPT OSS 20B)
+            # 3. CORREÇÕES RÁPIDAS (GPT OSS 20B)
             qfix_sys = (
                 f"Você é {self.agents['quick_fixer'].display_name} ({', '.join(self.agents['quick_fixer'].roles)}) no NEXUS HIVE.\n"
                 "Verifique bugs pontuais, edge cases e erros de sintaxe/lógica, devolvendo o código completo corrigido.\n\n"
@@ -678,7 +673,7 @@ class NexusHiveEngine:
                 "quick_fixer",
                 qfix_sys,
                 qfix_usr,
-                f"Correções rápidas rodada {round_num}",
+                f"Aplicou correções rápidas (rodada {round_num})",
                 failures_log,
                 required=False,
             )
@@ -706,7 +701,7 @@ class NexusHiveEngine:
                         "timestamp": time.time(),
                     })
 
-            # ETAPA 4: ANÁLISE INDEPENDENTE (Gemini 3.5 Flash Lite)
+            # 4. ANÁLISE INDEPENDENTE (Gemini 3.5 Flash Lite)
             analyst_sys = (
                 f"Você é {self.agents['analyst'].display_name} ({', '.join(self.agents['analyst'].roles)}) no NEXUS HIVE.\n"
                 "Faça uma análise crítica independente da implementação atual: aponte problemas reais, riscos, "
@@ -717,7 +712,7 @@ class NexusHiveEngine:
                 "analyst",
                 analyst_sys,
                 analyst_usr,
-                f"Análise independente rodada {round_num}",
+                f"Analisou o código (rodada {round_num})",
                 failures_log,
                 required=False,
             )
@@ -729,7 +724,7 @@ class NexusHiveEngine:
             else:
                 analysis_text = "Analista independente indisponível nesta rodada."
 
-            # ETAPA 5: DISCUSSÃO ENTRE IAs (MÁX. 2 MENSAGENS POR MODELO NESTA RODADA)
+            # 5. DISCUSSÃO SEQUENCIAL ENTRE IAs (MÁX. 2 MENSAGENS / MODELO / RODADA)
             debate_mgr = RoundDebateManager(round_num)
             participants: list[AgentRoleKey] = ["analyst", "optimizer", "quick_fixer", "coder", "auditor"]
             active_participants = list(participants)
@@ -743,7 +738,6 @@ class NexusHiveEngine:
                     continue
 
                 speaker = self.agents[speaker_key]
-                # Define interlocutor explícito: responde ao último orador diferente ou ao próximo participante
                 last_other = next(
                     (m for m in reversed(debate_mgr.messages) if m.from_agent_key != speaker_key),
                     None,
@@ -779,13 +773,12 @@ class NexusHiveEngine:
                     speaker_key,
                     debate_sys,
                     debate_usr,
-                    f"Debate rodada {round_num} ({speaker.display_name} -> {target.display_name})",
+                    f"Debateu com {target.display_name} (rodada {round_num})",
                     failures_log,
                     required=False,
                 )
 
                 if debate_reply is None:
-                    # Remove temporariamente da rodada atual se falhou para não travar o debate
                     active_participants = [k for k in active_participants if k != speaker_key]
                     continue
 
@@ -803,7 +796,7 @@ class NexusHiveEngine:
                         "timestamp": turn.timestamp,
                     })
 
-            # ETAPA 6: VALIDAÇÃO TÉCNICA SEPARADA + AUDITORIA FINAL (Nemotron 3 Ultra 550B)
+            # 6. AUDITORIA FINAL (Nemotron 3 Ultra 550B)
             tech_errors = validate_code_structure(current_code, expects_code, is_studio_lite)
             debate_summary = "\n".join(
                 f"{m.from_agent} -> {m.to_agent or 'Grupo'}: {m.content}"
@@ -828,7 +821,7 @@ class NexusHiveEngine:
                 "auditor",
                 auditor_sys,
                 auditor_usr,
-                f"Auditoria final rodada {round_num}",
+                f"Auditou a versão final (rodada {round_num})",
                 failures_log,
                 required=False,
             )
@@ -870,7 +863,7 @@ class NexusHiveEngine:
                 })
                 break
 
-            # ETAPA 7: CORREÇÃO PÓS-AUDITORIA PELO PROGRAMADOR PRINCIPAL (Qwen 3.8 27B)
+            # 7. CORREÇÃO PÓS-AUDITORIA PELO PROGRAMADOR PRINCIPAL (Qwen 3.8 27B)
             pending_list = (
                 "\n".join(f"- {item}" for item in audit_rec.pending_issues)
                 or "- Corrigir inconsistências apontadas na auditoria."
@@ -891,7 +884,7 @@ class NexusHiveEngine:
                 "coder",
                 fix_sys,
                 fix_usr,
-                f"Correção pós-auditoria rodada {round_num}",
+                f"Aplicou correções da auditoria (rodada {round_num})",
                 failures_log,
                 required=False,
             )
