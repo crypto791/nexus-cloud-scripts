@@ -457,14 +457,17 @@ class NexusHiveEngine:
         next_label: Optional[str] = None,
         required: bool = False,
         allow_skip: bool = False,
+        spec_override: Optional[HiveModelSpec] = None,
+        label_override: Optional[str] = None,
     ) -> Optional[str]:
-        spec = self.agents[key]
+        spec = spec_override or self.agents[key]
+        report_label = label_override or spec.display_name
         async with self._sequence_lock:
             self._set_status(key, "running", task_label)
             await self._emit(
                 on_progress,
-                spec.display_name,
-                f"{spec.display_name} trabalhando ({task_label})...",
+                report_label,
+                f"{report_label} trabalhando ({task_label})...",
                 "running",
             )
             t0 = time.monotonic()
@@ -477,7 +480,7 @@ class NexusHiveEngine:
                     _run_once,
                     timeout_seconds=40.0,
                     failures_log=failures_log,
-                    label=f"{spec.display_name} ({spec.model_id}) - {task_label}",
+                    label=f"{report_label} ({spec.model_id}) - {task_label}",
                 )
                 dt = time.monotonic() - t0
                 spec.elapsed_seconds += dt
@@ -491,20 +494,20 @@ class NexusHiveEngine:
                 if allow_skip and _is_skip_text(reply_text):
                     self._set_status(key, "skipped", "SKIP (mantendo código atual)")
                     skip_msg = (
-                        f"{spec.display_name} deu SKIP, mantendo código atual e indo para {next_label}..."
+                        f"{report_label} deu SKIP, mantendo código atual e indo para {next_label}..."
                         if next_label
-                        else f"{spec.display_name} deu SKIP (mantendo código atual)."
+                        else f"{report_label} deu SKIP (mantendo código atual)."
                     )
-                    await self._emit(on_progress, spec.display_name, skip_msg, "skipped")
+                    await self._emit(on_progress, report_label, skip_msg, "skipped")
                     return None
 
                 self._set_status(key, "done", task_label)
                 dest_msg = (
-                    f"{spec.display_name} terminou, indo para o próximo da fila ({next_label})..."
+                    f"{report_label} terminou, indo para o próximo da fila ({next_label})..."
                     if next_label
-                    else f"{spec.display_name} terminou a etapa."
+                    else f"{report_label} terminou a etapa."
                 )
-                await self._emit(on_progress, spec.display_name, dest_msg, "done")
+                await self._emit(on_progress, report_label, dest_msg, "done")
                 return reply_text
             except Exception as exc:
                 dt = time.monotonic() - t0
@@ -512,21 +515,75 @@ class NexusHiveEngine:
                 spec.requests_count += 1
                 self._set_status(key, "error", f"Falha: {task_label}")
                 failures_log.append({
-                    "agent": spec.display_name,
+                    "agent": report_label,
                     "model": spec.model_id,
                     "task": task_label,
                     "error": str(exc)[:300],
                     "timestamp": time.time(),
                 })
                 dest_msg = (
-                    f"{spec.display_name} teve falha, passando para o próximo da fila ({next_label})..."
+                    f"{report_label} teve falha, passando para o próximo da fila ({next_label})..."
                     if next_label
-                    else f"{spec.display_name} teve falha na etapa."
+                    else f"{report_label} teve falha na etapa."
                 )
-                await self._emit(on_progress, spec.display_name, dest_msg, "error")
+                await self._emit(on_progress, report_label, dest_msg, "error")
                 if required:
                     raise
                 return None
+
+    async def _call_quick_fixer_with_gemini_fallback(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        failures_log: list[dict[str, Any]],
+        on_progress: Optional[ProgressCallback] = None,
+        next_label: Optional[str] = None,
+    ) -> Optional[str]:
+        quick_out = await self._call_agent_safe(
+            "quick_fixer",
+            system_prompt,
+            user_prompt,
+            "Revisando falhas e detalhes",
+            failures_log,
+            on_progress=on_progress,
+            next_label=next_label,
+            required=False,
+            allow_skip=True,
+        )
+        if quick_out is not None:
+            return quick_out
+
+        # Se falhou (e não foi um SKIP limpo), troca o lugar com o Gemini para esta revisão rápida
+        if self.agents["quick_fixer"].status == "error":
+            gemini_spec = self.agents["analyst"]
+            fallback_spec = HiveModelSpec(
+                agent_key="quick_fixer",
+                display_name=self.agents["quick_fixer"].display_name,
+                provider="gemini",
+                model_id=gemini_spec.model_id,
+                roles=self.agents["quick_fixer"].roles,
+            )
+            await self._emit(
+                on_progress,
+                self.agents["quick_fixer"].display_name,
+                f"GPT OSS 20B falhou; assumindo revisão rápida com {gemini_spec.display_name}...",
+                "running",
+            )
+            return await self._call_agent_safe(
+                "quick_fixer",
+                system_prompt,
+                user_prompt,
+                "Revisão rápida via Gemini",
+                failures_log,
+                on_progress=on_progress,
+                next_label=next_label,
+                required=False,
+                allow_skip=True,
+                spec_override=fallback_spec,
+                label_override=f"{self.agents['quick_fixer'].display_name} (Gemini)",
+            )
+
+        return None
 
     def _parse_audit(
         self,
@@ -724,20 +781,16 @@ class NexusHiveEngine:
                 f"SOLICITAÇÃO:\n{prompt}\n\n"
                 f"SAÍDA PARA REVISÃO RÁPIDA:\n{current_output}"
             )
-            qfix_out = await self._call_agent_safe(
-                "quick_fixer",
+            qfix_out = await self._call_quick_fixer_with_gemini_fallback(
                 qfix_sys,
                 qfix_usr,
-                "Revisando falhas e detalhes",
                 failures_log,
                 on_progress=on_progress,
                 next_label="Google Gemini",
-                required=False,
-                allow_skip=True,
             )
             if qfix_out:
                 current_output = self._preserve_existing_code_if_needed(current_output, qfix_out)
-                msg = f"Rodada {round_num}: revisado por {self.agents['quick_fixer'].display_name}."
+                msg = f"Rodada {round_num}: revisado na etapa rápida."
                 self.agents["quick_fixer"].fixes_applied += 1
                 all_fixed_errors.append(msg)
                 code_versions.append({
