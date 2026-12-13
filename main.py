@@ -2,12 +2,16 @@ import os
 import re
 import json
 import time
+import hmac
+import uuid
+import hashlib
 import asyncio
+from dataclasses import dataclass, field
 from urllib.parse import urlparse
 from typing import Any, Optional, Literal
 
 import httpx
-from fastapi import FastAPI
+from fastapi import FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
@@ -24,6 +28,16 @@ NO_EXPIRATION_USER_IDS = {8842541418}
 
 DEFAULT_USAGE_SECONDS = int(os.getenv("DEFAULT_USAGE_SECONDS", "7200"))
 MAX_TICK_SECONDS = int(os.getenv("MAX_TICK_SECONDS", "300"))
+SESSION_TTL_SECONDS = int(os.getenv("SESSION_TTL_SECONDS", "3600"))
+MAX_ACTIVE_SESSIONS = int(os.getenv("MAX_ACTIVE_SESSIONS", "256"))
+MAX_CONCURRENT_PER_USER = int(os.getenv("MAX_CONCURRENT_PER_USER", "2"))
+MAX_GLOBAL_CONCURRENCY = int(os.getenv("MAX_GLOBAL_CONCURRENCY", "48"))
+MAX_STORED_HISTORY_PER_SESSION = int(os.getenv("MAX_STORED_HISTORY_PER_SESSION", "40"))
+MAX_STORED_RESULTS_PER_SESSION = int(os.getenv("MAX_STORED_RESULTS_PER_SESSION", "10"))
+SESSION_SIGNING_SECRET = (
+    os.getenv("SESSION_SIGNING_SECRET", "").strip()
+    or hashlib.sha256(f"nexus_session_salt:{APP_VERSION}:{os.getenv('RENDER_SERVICE_ID', 'local')}".encode()).hexdigest()
+)
 
 
 def _clean_url(raw_url: Any, fallback: str) -> str:
@@ -71,10 +85,10 @@ def _parse_int(value: Any) -> Optional[int]:
     return None
 
 
-OFFICIAL_GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
-OFFICIAL_OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
-OFFICIAL_GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
-DEFAULT_RENDER_URL = "https://nexus-cloud-vf72.onrender.com"
+OFFICIAL_GEMINI_BASE = "[https://generativelanguage.googleapis.com/v1beta/models](https://generativelanguage.googleapis.com/v1beta/models)"
+OFFICIAL_OPENROUTER_URL = "[https://openrouter.ai/api/v1/chat/completions](https://openrouter.ai/api/v1/chat/completions)"
+OFFICIAL_GROQ_URL = "[https://api.groq.com/openai/v1/chat/completions](https://api.groq.com/openai/v1/chat/completions)"
+DEFAULT_RENDER_URL = "[https://nexus-cloud-vf72.onrender.com](https://nexus-cloud-vf72.onrender.com)"
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 GEMINI_MODEL = _clean_model(os.getenv("GEMINI_MODEL", "gemini-2.5-flash"), "gemini-2.5-flash")
@@ -282,6 +296,331 @@ def has_no_expiration(user_id: Optional[int]) -> bool:
     return user_id is not None and user_id in NO_EXPIRATION_USER_IDS
 
 
+def _sign_session_token(session_id: str, owner_key: str) -> str:
+    payload = f"{session_id}:{owner_key}".encode("utf-8")
+    digest = hmac.new(SESSION_SIGNING_SECRET.encode("utf-8"), payload, hashlib.sha256).hexdigest()
+    return f"{session_id}.{digest[:24]}"
+
+
+def _verify_session_token(session_id: str, owner_key: str, token: Optional[str]) -> bool:
+    if not token or not isinstance(token, str):
+        return False
+    expected = _sign_session_token(session_id, owner_key)
+    return hmac.compare_digest(token.strip(), expected)
+
+
+@dataclass
+class UserSession:
+    session_id: str
+    session_token: str
+    owner_key: str
+    user_id: Optional[int]
+    no_expiration: bool
+    remaining_seconds: Optional[int]
+    created_at: float
+    last_activity: float
+    last_usage_tick: Optional[float]
+    history: list[dict[str, Any]] = field(default_factory=list)
+    context_snapshot: dict[str, Any] = field(default_factory=dict)
+    recent_results: list[dict[str, Any]] = field(default_factory=list)
+    active_executions: int = 0
+    total_requests: int = 0
+
+    def is_expired(self, now: float, ttl_seconds: int) -> bool:
+        if self.no_expiration:
+            return False
+        if self.remaining_seconds is not None and self.remaining_seconds <= 0:
+            return True
+        if ttl_seconds > 0 and (now - self.last_activity) > ttl_seconds:
+            return True
+        return False
+
+    def to_usage_dict(self) -> dict[str, Any]:
+        expired = False if self.no_expiration else (
+            True if (self.remaining_seconds is not None and self.remaining_seconds <= 0) else False
+        )
+        return {
+            "user_id": self.user_id,
+            "no_expiration": self.no_expiration,
+            "remaining_seconds": None if self.no_expiration else self.remaining_seconds,
+            "expired": expired,
+        }
+
+
+class SessionRegistry:
+    def __init__(
+        self,
+        ttl_seconds: int = SESSION_TTL_SECONDS,
+        max_sessions: int = MAX_ACTIVE_SESSIONS,
+        max_per_user: int = MAX_CONCURRENT_PER_USER,
+        max_global: int = MAX_GLOBAL_CONCURRENCY,
+    ):
+        self.ttl_seconds = ttl_seconds
+        self.max_sessions = max(16, max_sessions)
+        self.max_per_user = max(1, max_per_user)
+        self.max_global = max(1, max_global)
+        self._lock = asyncio.Lock()
+        self._sessions: dict[str, UserSession] = {}
+        self._user_latest_session: dict[str, str] = {}
+        self._global_sem = asyncio.Semaphore(self.max_global)
+        self._user_sems: dict[str, asyncio.Semaphore] = {}
+
+    def _canonical_owner_key(self, uid: Optional[int], session_id_hint: Optional[str] = None) -> str:
+        if uid is not None and uid > 0:
+            return f"uid:{uid}"
+        if session_id_hint:
+            return f"sid:{session_id_hint}"
+        return f"guest:{uuid.uuid4().hex[:12]}"
+
+    def _get_user_semaphore(self, owner_key: str) -> asyncio.Semaphore:
+        sem = self._user_sems.get(owner_key)
+        if sem is None:
+            sem = asyncio.Semaphore(self.max_per_user)
+            self._user_sems[owner_key] = sem
+        return sem
+
+    def _purge_expired_unlocked(self, now: float) -> None:
+        expired_ids = [
+            sid for sid, sess in self._sessions.items()
+            if sess.active_executions == 0 and sess.is_expired(now, self.ttl_seconds)
+        ]
+        for sid in expired_ids:
+            sess = self._sessions.pop(sid, None)
+            if sess and self._user_latest_session.get(sess.owner_key) == sid:
+                del self._user_latest_session[sess.owner_key]
+
+    def _evict_if_over_capacity_unlocked(self) -> None:
+        if len(self._sessions) <= self.max_sessions:
+            return
+        candidates = [
+            sess for sess in self._sessions.values()
+            if sess.active_executions == 0 and not sess.no_expiration
+        ]
+        candidates.sort(key=lambda s: s.last_activity)
+        for sess in candidates:
+            if len(self._sessions) <= self.max_sessions:
+                break
+            self._sessions.pop(sess.session_id, None)
+            if self._user_latest_session.get(sess.owner_key) == sess.session_id:
+                del self._user_latest_session[sess.owner_key]
+
+    def _apply_usage_tick_unlocked(self, sess: UserSession, now: float, is_active: bool) -> None:
+        uid = sess.user_id
+        no_exp = has_no_expiration(uid)
+        sess.no_expiration = no_exp
+        if no_exp:
+            sess.remaining_seconds = None
+            sess.last_usage_tick = now if is_active else None
+            USAGE_MEMORY[str(uid)] = {
+                "remaining_seconds": None,
+                "no_expiration": True,
+                "last_seen": now if is_active else None,
+            }
+            return
+
+        remaining = _parse_int(sess.remaining_seconds)
+        if remaining is None:
+            remaining = DEFAULT_USAGE_SECONDS
+        remaining = max(0, min(remaining, DEFAULT_USAGE_SECONDS * 24))
+
+        last_tick = sess.last_usage_tick
+        if isinstance(last_tick, (int, float)) and is_active:
+            elapsed = max(0.0, now - float(last_tick))
+            deduct = min(int(elapsed), MAX_TICK_SECONDS, remaining)
+            remaining = max(0, remaining - deduct)
+
+        sess.remaining_seconds = remaining
+        sess.last_usage_tick = now if is_active else None
+        if uid is not None:
+            USAGE_MEMORY[str(uid)] = {
+                "remaining_seconds": remaining,
+                "no_expiration": False,
+                "last_seen": now if is_active else None,
+            }
+
+    async def create_session(self, uid: Optional[int], is_active: bool = True) -> UserSession:
+        now = time.monotonic()
+        async with self._lock:
+            self._purge_expired_unlocked(now)
+            sid = f"sess_{uuid.uuid4().hex[:16]}"
+            owner_key = self._canonical_owner_key(uid, sid)
+            token = _sign_session_token(sid, owner_key)
+            no_exp = has_no_expiration(uid)
+
+            initial_rem: Optional[int] = None
+            if not no_exp and uid is not None and isinstance(USAGE_MEMORY.get(str(uid)), dict):
+                prev_rem = _parse_int(USAGE_MEMORY[str(uid)].get("remaining_seconds"))
+                initial_rem = prev_rem if prev_rem is not None else DEFAULT_USAGE_SECONDS
+            elif not no_exp:
+                initial_rem = DEFAULT_USAGE_SECONDS
+
+            sess = UserSession(
+                session_id=sid,
+                session_token=token,
+                owner_key=owner_key,
+                user_id=uid,
+                no_expiration=no_exp,
+                remaining_seconds=initial_rem,
+                created_at=now,
+                last_activity=now,
+                last_usage_tick=now if is_active else None,
+            )
+            self._apply_usage_tick_unlocked(sess, now, is_active=is_active)
+            self._sessions[sid] = sess
+            if uid is not None:
+                self._user_latest_session[owner_key] = sid
+            self._evict_if_over_capacity_unlocked()
+            return sess
+
+    async def resolve_or_create_session(
+        self,
+        *,
+        uid: Optional[int],
+        requested_session_id: Optional[str],
+        session_token: Optional[str],
+        is_active: bool = True,
+    ) -> UserSession:
+        now = time.monotonic()
+        async with self._lock:
+            self._purge_expired_unlocked(now)
+
+            if requested_session_id:
+                existing = self._sessions.get(requested_session_id)
+                if existing is None:
+                    raise PermissionError("Sessão inexistente ou expirada.")
+                if existing.is_expired(now, self.ttl_seconds):
+                    self._sessions.pop(requested_session_id, None)
+                    raise PermissionError("Sessão expirada.")
+
+                if not _verify_session_token(existing.session_id, existing.owner_key, session_token):
+                    raise PermissionError("Acesso negado: token de sessão inválido ou ausente.")
+
+                if uid is not None and existing.user_id is not None and existing.user_id != uid:
+                    raise PermissionError("Acesso negado: sessão pertence a outro usuário.")
+
+                if uid is not None and existing.user_id is None:
+                    existing.user_id = uid
+                    existing.owner_key = f"uid:{uid}"
+                    existing.session_token = _sign_session_token(existing.session_id, existing.owner_key)
+
+                existing.last_activity = now
+                self._apply_usage_tick_unlocked(existing, now, is_active=is_active)
+                return existing
+
+            if uid is not None:
+                owner_key = f"uid:{uid}"
+                latest_sid = self._user_latest_session.get(owner_key)
+                if latest_sid and latest_sid in self._sessions:
+                    latest = self._sessions[latest_sid]
+                    if not latest.is_expired(now, self.ttl_seconds):
+                        latest.last_activity = now
+                        self._apply_usage_tick_unlocked(latest, now, is_active=is_active)
+                        return latest
+
+        return await self.create_session(uid=uid, is_active=is_active)
+
+    async def get_session_strict(
+        self,
+        session_id: str,
+        session_token: Optional[str],
+        caller_user_id: Optional[int] = None,
+    ) -> UserSession:
+        now = time.monotonic()
+        async with self._lock:
+            self._purge_expired_unlocked(now)
+            sess = self._sessions.get(session_id)
+            if sess is None or sess.is_expired(now, self.ttl_seconds):
+                self._sessions.pop(session_id, None)
+                raise PermissionError("Sessão não encontrada ou expirada.")
+            if not _verify_session_token(sess.session_id, sess.owner_key, session_token):
+                raise PermissionError("Acesso negado à sessão de outro usuário.")
+            if caller_user_id is not None and sess.user_id is not None and sess.user_id != caller_user_id:
+                raise PermissionError("Acesso negado: identidade divergente da sessão.")
+            sess.last_activity = now
+            return sess
+
+    async def heartbeat(
+        self,
+        *,
+        uid: Optional[int],
+        requested_session_id: Optional[str],
+        session_token: Optional[str],
+        is_active: bool = True,
+    ) -> UserSession:
+        sess = await self.resolve_or_create_session(
+            uid=uid,
+            requested_session_id=requested_session_id,
+            session_token=session_token,
+            is_active=is_active,
+        )
+        return sess
+
+    async def prepare_history_and_context(
+        self,
+        sess: UserSession,
+        incoming_history: Any,
+        context_meta: dict[str, Any],
+    ) -> list[dict[str, Any]]:
+        async with self._lock:
+            sess.last_activity = time.monotonic()
+            sess.context_snapshot = dict(context_meta)
+            if isinstance(incoming_history, list) and len(incoming_history) > 0:
+                sanitized: list[dict[str, Any]] = []
+                for item in incoming_history[-MAX_STORED_HISTORY_PER_SESSION:]:
+                    if isinstance(item, dict):
+                        role = item.get("role", "user")
+                        txt = item.get("text", item.get("content", ""))
+                        if role in ("user", "model", "assistant") and isinstance(txt, str) and txt.strip():
+                            sanitized.append({"role": role, "text": txt[:MAX_MESSAGE_LENGTH]})
+                sess.history = sanitized
+            return [dict(m) for m in sess.history[-MAX_HISTORY:]]
+
+    async def append_turn_and_result(
+        self,
+        sess: UserSession,
+        user_message: str,
+        model_reply: str,
+        result_summary: dict[str, Any],
+    ) -> None:
+        async with self._lock:
+            now = time.monotonic()
+            sess.last_activity = now
+            sess.total_requests += 1
+            sess.history.append({"role": "user", "text": user_message[:MAX_MESSAGE_LENGTH]})
+            sess.history.append({"role": "model", "text": model_reply[:MAX_MESSAGE_LENGTH]})
+            if len(sess.history) > MAX_STORED_HISTORY_PER_SESSION:
+                sess.history = sess.history[-MAX_STORED_HISTORY_PER_SESSION:]
+            sess.recent_results.append({
+                "timestamp": time.time(),
+                "summary": result_summary,
+            })
+            if len(sess.recent_results) > MAX_STORED_RESULTS_PER_SESSION:
+                sess.recent_results = sess.recent_results[-MAX_STORED_RESULTS_PER_SESSION:]
+
+    async def mark_execution_start(self, sess: UserSession) -> None:
+        async with self._lock:
+            sess.active_executions += 1
+            sess.last_activity = time.monotonic()
+
+    async def mark_execution_end(self, sess: UserSession) -> None:
+        async with self._lock:
+            sess.active_executions = max(0, sess.active_executions - 1)
+            sess.last_activity = time.monotonic()
+
+    async def active_count(self) -> int:
+        now = time.monotonic()
+        async with self._lock:
+            self._purge_expired_unlocked(now)
+            return len(self._sessions)
+
+
+SESSION_REGISTRY = SessionRegistry()
+
+
+def has_no_expiration(user_id: Optional[int]) -> bool:
+    return user_id is not None and user_id in NO_EXPIRATION_USER_IDS
+
+
 def touch_user_usage(user_id: Optional[int], is_active: bool = True) -> dict[str, Any]:
     now = time.monotonic()
     no_exp = has_no_expiration(user_id)
@@ -334,6 +673,8 @@ class ChatRequest(BaseModel):
     is_studio_lite: Optional[bool] = False
     no_expiration: Optional[bool] = False
     user_id: Optional[int] = None
+    session_id: Optional[str] = None
+    session_token: Optional[str] = None
     is_active: Optional[bool] = True
     studio_lite_explorer: Optional[Any] = None
     context: Optional[Any] = None
@@ -344,6 +685,8 @@ class ChatRequest(BaseModel):
 
 class SessionHeartbeatRequest(BaseModel):
     user_id: Optional[int] = None
+    session_id: Optional[str] = None
+    session_token: Optional[str] = None
     no_expiration: Optional[bool] = False
     is_active: Optional[bool] = True
     player: Optional[Any] = None
@@ -369,6 +712,7 @@ def build_player_context(
     studio_lite_explorer: Any = None,
     place_id: Optional[int] = None,
     usage_info: Optional[dict[str, Any]] = None,
+    session_id: Optional[str] = None,
 ) -> str:
     mode_label = (
         'acao="criar" (APENAS CRIAR NA ABA CÓDIGOS - NÃO INJETAR)'
@@ -380,6 +724,7 @@ def build_player_context(
     rem_sec = usage_info.get("remaining_seconds") if usage_info else None
 
     sections = [
+        f"SESSAO_ISOLADA_ID: {session_id or 'desconhecida'}",
         f"MODO DE CÓDIGO SOLICITADO: {mode_label}",
         f"PLACE_ID_ATUAL: {place_id if place_id is not None else 'desconhecido'}",
         f"STUDIO_LITE_ATIVO ({STUDIO_LITE_PLACE_ID}): {'SIM' if is_studio_lite else 'NÃO'}",
@@ -465,14 +810,86 @@ async def get_config():
 
 @app.get("/api/health")
 async def health():
-    return {"success": True, "status": "online", "version": APP_VERSION, "available_providers": get_available_providers()}
+    return {
+        "success": True,
+        "status": "online",
+        "version": APP_VERSION,
+        "available_providers": get_available_providers(),
+        "active_sessions": await SESSION_REGISTRY.active_count(),
+    }
+
+
+@app.post("/api/session/create")
+async def session_create(req: SessionHeartbeatRequest):
+    uid = extract_user_id(req.player, req.context, req.user_id)
+    sess = await SESSION_REGISTRY.create_session(
+        uid=uid,
+        is_active=bool(req.is_active if req.is_active is not None else True),
+    )
+    usage = sess.to_usage_dict()
+    return {
+        "success": True,
+        "session_id": sess.session_id,
+        "session_token": sess.session_token,
+        **usage,
+        "version": APP_VERSION,
+    }
+
+
+@app.get("/api/session/{session_id}")
+async def session_inspect(
+    session_id: str,
+    x_session_token: Optional[str] = Header(default=None),
+    user_id: Optional[int] = None,
+):
+    try:
+        sess = await SESSION_REGISTRY.get_session_strict(
+            session_id=session_id,
+            session_token=x_session_token,
+            caller_user_id=user_id,
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+
+    return {
+        "success": True,
+        "session_id": sess.session_id,
+        "history_count": len(sess.history),
+        "recent_results_count": len(sess.recent_results),
+        **sess.to_usage_dict(),
+        "version": APP_VERSION,
+    }
 
 
 @app.post("/api/session/heartbeat")
-async def session_heartbeat(req: SessionHeartbeatRequest):
+async def session_heartbeat(
+    req: SessionHeartbeatRequest,
+    x_session_token: Optional[str] = Header(default=None),
+):
     uid = extract_user_id(req.player, req.context, req.user_id)
-    usage = touch_user_usage(user_id=uid, is_active=bool(req.is_active if req.is_active is not None else True))
-    return {"success": True, **usage, "version": APP_VERSION}
+    token = req.session_token or x_session_token
+    try:
+        sess = await SESSION_REGISTRY.heartbeat(
+            uid=uid,
+            requested_session_id=req.session_id,
+            session_token=token,
+            is_active=bool(req.is_active if req.is_active is not None else True),
+        )
+    except PermissionError as exc:
+        return {
+            "success": False,
+            "Success": False,
+            "error": str(exc),
+            "version": APP_VERSION,
+        }
+    usage = sess.to_usage_dict()
+    return {
+        "success": True,
+        "session_id": sess.session_id,
+        "session_token": sess.session_token,
+        **usage,
+        "version": APP_VERSION,
+    }
 
 
 async def ask_gemini(
@@ -633,13 +1050,21 @@ async def _call_single_provider(
     raise ValueError(f"Provedor inválido: {provider}")
 
 
-def _build_hive_engine(history: Any, player_context: str) -> NexusHiveEngine:
+def _build_hive_engine(
+    history: list[dict[str, Any]],
+    player_context: str,
+    session_id: str,
+    owner_user_id: Optional[int],
+) -> NexusHiveEngine:
+    isolated_history = [dict(m) for m in history]
+    isolated_ctx = str(player_context)
+
     async def _invoke_agent(spec: HiveModelSpec, system_prompt: str, user_prompt: str) -> dict[str, Any]:
         return await _call_single_provider(
             provider=spec.provider,
             message=user_prompt,
-            history=history,
-            player_context=player_context,
+            history=isolated_history,
+            player_context=isolated_ctx,
             sys_override=system_prompt,
             model_override=spec.model_id,
         )
@@ -649,6 +1074,8 @@ def _build_hive_engine(history: Any, player_context: str) -> NexusHiveEngine:
         default_groq_model=GROQ_MODEL,
         default_gemini_model=GEMINI_MODEL,
         default_openrouter_model=OPENROUTER_MODEL,
+        session_id=session_id,
+        owner_user_id=owner_user_id,
     )
 
 
@@ -667,16 +1094,40 @@ def _extract_hive_steps(hive_result: dict[str, Any]) -> list[dict[str, str]]:
     return steps
 
 
-async def _run_chat_pipeline(data: ChatRequest, on_progress: Any = None) -> dict[str, Any]:
+async def _run_chat_pipeline(
+    data: ChatRequest,
+    on_progress: Any = None,
+    header_token: Optional[str] = None,
+) -> dict[str, Any]:
     uid = extract_user_id(data.player, data.context, data.user_id)
-    usage = touch_user_usage(user_id=uid, is_active=bool(data.is_active if data.is_active is not None else True))
+    token = data.session_token or header_token
+    is_active = bool(data.is_active if data.is_active is not None else True)
 
+    try:
+        sess = await SESSION_REGISTRY.resolve_or_create_session(
+            uid=uid,
+            requested_session_id=data.session_id,
+            session_token=token,
+            is_active=is_active,
+        )
+    except PermissionError as exc:
+        return {
+            "success": False,
+            "Success": False,
+            "error": str(exc),
+            "message": str(exc),
+            "version": APP_VERSION,
+        }
+
+    usage = sess.to_usage_dict()
     if usage["expired"]:
         return {
             "success": False,
             "Success": False,
             "error": "Seu tempo de uso disponível acabou.",
             "message": "Seu tempo de uso disponível acabou.",
+            "session_id": sess.session_id,
+            "session_token": sess.session_token,
             "remaining_seconds": 0,
             "expired": True,
             "version": APP_VERSION,
@@ -686,6 +1137,16 @@ async def _run_chat_pipeline(data: ChatRequest, on_progress: Any = None) -> dict
     is_studio_lite = is_verified_studio_lite(place_id, data.studio_lite_explorer)
     safe_code_mode = data.code_mode if data.code_mode in ("inject", "create") else "inject"
 
+    effective_history = await SESSION_REGISTRY.prepare_history_and_context(
+        sess,
+        data.history,
+        {
+            "place_id": place_id,
+            "is_studio_lite": is_studio_lite,
+            "code_mode": safe_code_mode,
+        },
+    )
+
     player_context = build_player_context(
         data.player,
         data.context,
@@ -694,6 +1155,7 @@ async def _run_chat_pipeline(data: ChatRequest, on_progress: Any = None) -> dict
         studio_lite_explorer=data.studio_lite_explorer,
         place_id=place_id,
         usage_info=usage,
+        session_id=sess.session_id,
     )
 
     available = get_available_providers()
@@ -703,6 +1165,8 @@ async def _run_chat_pipeline(data: ChatRequest, on_progress: Any = None) -> dict
             "Success": False,
             "error": "Falha ao conectar ao provedor de IA: nenhuma API key configurada no servidor.",
             "message": "Falha ao conectar ao provedor de IA: nenhuma API key configurada no servidor.",
+            "session_id": sess.session_id,
+            "session_token": sess.session_token,
             "version": APP_VERSION,
         }
 
@@ -724,93 +1188,155 @@ async def _run_chat_pipeline(data: ChatRequest, on_progress: Any = None) -> dict
             "Revise e melhore o que for preciso; se não houver alteração necessária, os agentes intermediários podem responder SKIP mantendo o código atual.]"
         )
 
+    user_sem = SESSION_REGISTRY._get_user_semaphore(sess.owner_key)
+    await SESSION_REGISTRY.mark_execution_start(sess)
+
+    async def _emit_isolated(ev: dict[str, Any]) -> None:
+        if on_progress:
+            payload_ev = dict(ev)
+            payload_ev["session_id"] = sess.session_id
+            await on_progress(payload_ev)
+
     try:
-        if use_hive:
-            engine = _build_hive_engine(data.history, player_context)
-            hive_res = await engine.execute(
-                prompt=effective_prompt,
-                environment_context=player_context,
-                base_code_rules=SHARED_CODE_RULES,
-                is_studio_lite=is_studio_lite,
-                on_progress=on_progress,
-            )
-            final_reply = str(hive_res.get("final_output") or "").strip()
-            if not final_reply:
-                notice = str(hive_res.get("honest_notice") or "Nenhum agente do Hive conseguiu responder.")
-                raise RuntimeError(notice)
+        async with SESSION_REGISTRY._global_sem:
+            async with user_sem:
+                if use_hive:
+                    engine = _build_hive_engine(
+                        history=effective_history,
+                        player_context=player_context,
+                        session_id=sess.session_id,
+                        owner_user_id=sess.user_id,
+                    )
+                    hive_res = await engine.execute(
+                        prompt=effective_prompt,
+                        environment_context=player_context,
+                        base_code_rules=SHARED_CODE_RULES,
+                        is_studio_lite=is_studio_lite,
+                        on_progress=_emit_isolated if on_progress else None,
+                    )
+                    final_reply = str(hive_res.get("final_output") or "").strip()
+                    if not final_reply:
+                        notice = str(hive_res.get("honest_notice") or "Nenhum agente do Hive conseguiu responder.")
+                        raise RuntimeError(notice)
 
-            steps = _extract_hive_steps(hive_res)
-            return {
-                "success": True,
-                "Success": True,
-                "mode": "hive_beautify" if beautify_mode else ("hive_relay" if data.feedback_negative else "hive"),
-                "hive_steps": steps,
-                "hive_panel": hive_res.get("control_panel"),
-                "reply": final_reply,
-                "response": final_reply,
-                "answer": final_reply,
-                "provider": "hive",
-                "provider_name": "NEXUS HIVE (5 Agentes)",
-                "model": "multi-agent",
-                "no_expiration": usage["no_expiration"],
-                "remaining_seconds": usage["remaining_seconds"],
-                "expired": usage["expired"],
-                "version": APP_VERSION,
-            }
+                    steps = _extract_hive_steps(hive_res)
+                    await SESSION_REGISTRY.append_turn_and_result(
+                        sess,
+                        data.message,
+                        final_reply,
+                        {
+                            "session_id": sess.session_id,
+                            "execution_id": hive_res.get("execution_id"),
+                            "provider": "hive",
+                            "approved": hive_res.get("approved"),
+                        },
+                    )
+                    latest_usage = sess.to_usage_dict()
+                    return {
+                        "success": True,
+                        "Success": True,
+                        "session_id": sess.session_id,
+                        "session_token": sess.session_token,
+                        "mode": "hive_beautify" if beautify_mode else ("hive_relay" if data.feedback_negative else "hive"),
+                        "hive_steps": steps,
+                        "hive_panel": hive_res.get("control_panel"),
+                        "reply": final_reply,
+                        "response": final_reply,
+                        "answer": final_reply,
+                        "provider": "hive",
+                        "provider_name": "NEXUS HIVE (5 Agentes)",
+                        "model": "multi-agent",
+                        "no_expiration": latest_usage["no_expiration"],
+                        "remaining_seconds": latest_usage["remaining_seconds"],
+                        "expired": latest_usage["expired"],
+                        "version": APP_VERSION,
+                    }
 
-        candidates: list[str] = []
-        for p in (data.provider, DEFAULT_PROVIDER, "groq", "gemini", "openrouter"):
-            if p and p in available and p not in candidates:
-                candidates.append(p)
+                candidates: list[str] = []
+                for p in (data.provider, DEFAULT_PROVIDER, "groq", "gemini", "openrouter"):
+                    if p and p in available and p not in candidates:
+                        candidates.append(p)
 
-        errors: list[str] = []
-        for prov in candidates:
-            prov_name = get_provider_name(prov)
-            if on_progress:
-                await on_progress({"agent": prov_name, "status": "running", "message": f"{prov_name} respondendo..."})
-            try:
-                res = await _call_single_provider(prov, effective_prompt, data.history, player_context)
-                reply = res["reply"]
-                return {
-                    "success": True,
-                    "Success": True,
-                    "mode": "normal",
-                    "hive_steps": [{"agent": prov_name, "status": "done", "message": f"{prov_name} respondeu."}],
-                    "reply": reply,
-                    "response": reply,
-                    "answer": reply,
-                    "provider": prov,
-                    "provider_name": prov_name,
-                    "model": res["model"],
-                    "finish_reason": res.get("finish_reason"),
-                    "no_expiration": usage["no_expiration"],
-                    "remaining_seconds": usage["remaining_seconds"],
-                    "expired": usage["expired"],
-                    "version": APP_VERSION,
-                }
-            except Exception as exc:
-                errors.append(f"{prov}: {type(exc).__name__}: {str(exc)[:180]}")
+                errors: list[str] = []
+                for prov in candidates:
+                    prov_name = get_provider_name(prov)
+                    if on_progress:
+                        await _emit_isolated({"agent": prov_name, "status": "running", "message": f"{prov_name} respondendo..."})
+                    try:
+                        res = await _call_single_provider(prov, effective_prompt, effective_history, player_context)
+                        reply = res["reply"]
+                        await SESSION_REGISTRY.append_turn_and_result(
+                            sess,
+                            data.message,
+                            reply,
+                            {
+                                "session_id": sess.session_id,
+                                "provider": prov,
+                                "model": res["model"],
+                            },
+                        )
+                        latest_usage = sess.to_usage_dict()
+                        return {
+                            "success": True,
+                            "Success": True,
+                            "session_id": sess.session_id,
+                            "session_token": sess.session_token,
+                            "mode": "normal",
+                            "hive_steps": [{"agent": prov_name, "status": "done", "message": f"{prov_name} respondeu."}],
+                            "reply": reply,
+                            "response": reply,
+                            "answer": reply,
+                            "provider": prov,
+                            "provider_name": prov_name,
+                            "model": res["model"],
+                            "finish_reason": res.get("finish_reason"),
+                            "no_expiration": latest_usage["no_expiration"],
+                            "remaining_seconds": latest_usage["remaining_seconds"],
+                            "expired": latest_usage["expired"],
+                            "version": APP_VERSION,
+                        }
+                    except Exception as exc:
+                        errors.append(f"{prov}: {type(exc).__name__}: {str(exc)[:180]}")
 
-        raise RuntimeError(" | ".join(errors))
+                raise RuntimeError(" | ".join(errors))
 
+    except asyncio.CancelledError:
+        return {
+            "success": False,
+            "Success": False,
+            "session_id": sess.session_id,
+            "error": "Execução cancelada.",
+            "message": "Execução cancelada.",
+            "version": APP_VERSION,
+        }
     except Exception as exc:
         err_detail = str(exc)[:300]
         return {
             "success": False,
             "Success": False,
+            "session_id": sess.session_id,
+            "session_token": sess.session_token,
             "error": f"Falha ao conectar ao provedor de IA: {err_detail}",
             "message": f"Falha ao conectar ao provedor de IA: {err_detail}",
             "version": APP_VERSION,
         }
+    finally:
+        await SESSION_REGISTRY.mark_execution_end(sess)
 
 
 @app.post("/api/chat")
-async def chat(data: ChatRequest):
-    return await _run_chat_pipeline(data, on_progress=None)
+async def chat(
+    data: ChatRequest,
+    x_session_token: Optional[str] = Header(default=None),
+):
+    return await _run_chat_pipeline(data, on_progress=None, header_token=x_session_token)
 
 
 @app.post("/api/chat/stream")
-async def chat_stream(data: ChatRequest):
+async def chat_stream(
+    data: ChatRequest,
+    x_session_token: Optional[str] = Header(default=None),
+):
     queue: asyncio.Queue[Optional[dict[str, Any]]] = asyncio.Queue()
 
     async def _push_progress(step_info: dict[str, Any]) -> None:
@@ -818,8 +1344,22 @@ async def chat_stream(data: ChatRequest):
 
     async def _worker() -> None:
         try:
-            final_payload = await _run_chat_pipeline(data, on_progress=_push_progress)
+            final_payload = await _run_chat_pipeline(
+                data,
+                on_progress=_push_progress,
+                header_token=x_session_token,
+            )
             await queue.put({"type": "done", "payload": final_payload})
+        except asyncio.CancelledError:
+            await queue.put({
+                "type": "done",
+                "payload": {
+                    "success": False,
+                    "Success": False,
+                    "error": "Stream cancelado.",
+                    "version": APP_VERSION,
+                },
+            })
         except Exception as exc:
             await queue.put({
                 "type": "done",
