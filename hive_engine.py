@@ -18,7 +18,7 @@ def _is_skip_text(text: Optional[str]) -> bool:
     cleaned = text.strip().strip("`").strip()
     return bool(
         re.match(
-            r"^\[?\s*(SKIP\vert{}NO_CHANGE\vert{}SEM_ALTERACAO\vert{}SEM_ALTERAÇÃO\vert{}NADA_A_ALTERAR)\s*\]?$",
+            r"^\[?\s*(SKIP|NO_CHANGE|SEM_ALTERACAO|SEM_ALTERAÇÃO|NADA_A_ALTERAR)\s*\]?$",
             cleaned,
             re.I,
         )
@@ -95,8 +95,14 @@ class HiveTaskDetector:
     ]
 
     HIVE_TRIGGER_PATTERNS = [
-        re.compile(r"\b(c[oó]digo|script|localscript|modulescript|sistema|minigame|jogo|ui|gui|menu|bot[aõ]o|comando|remote|event|datastore|tween|hitbox|invent[aá]rio|loja|shop|admin|mod)\b", re.I),
-        re.compile(r"\b(criar|crie|cria|gerar|gere|gera|fazer|fa[cç]a|montar|construir|desenvolver|programar|injetar|corrigir|arrumar|consertar|otimizar|melhorar|revisar|auditar|analisar|debugar|explicar)\b", re.I),
+        re.compile(
+            r"\b(c[oó]digo|script|localscript|modulescript|sistema|minigame|jogo|ui|gui|menu|bot[aõ]o|comando|remote|event|datastore|tween|hitbox|invent[aá]rio|loja|shop|admin|mod)\b",
+            re.I,
+        ),
+        re.compile(
+            r"\b(criar|crie|cria|gerar|gere|gera|fazer|fa[cç]a|montar|construir|desenvolver|programar|injetar|corrigir|arrumar|consertar|otimizar|melhorar|revisar|auditar|analisar|debugar|explicar)\b",
+            re.I,
+        ),
         re.compile(r"\b(erro|bug|falha|crash|problema|n[aã]o funciona|trava|lag)\b", re.I),
     ]
 
@@ -142,7 +148,7 @@ class HiveTaskDetector:
 
 
 # ============================================================
-# 2. FILA SEQUENCIAL E CONTROLE POR PROVEDOR
+# 2. FILA SEQUENCIAL E CONTROLE POR PROVEDOR (POR EXECUÇÃO)
 # ============================================================
 
 class ProviderRateLimiter:
@@ -171,6 +177,8 @@ class ProviderRateLimiter:
 
             try:
                 return await asyncio.wait_for(coro_factory(), timeout=timeout_seconds)
+            except asyncio.CancelledError:
+                raise
             except Exception as exc:
                 last_err = exc
                 msg = str(exc)
@@ -350,7 +358,7 @@ def validate_code_structure(text: str, expects_code: bool, is_studio_lite: bool)
 
 
 # ============================================================
-# 5. ORQUESTRADOR NEXUS HIVE (CADEIA COLABORATIVA COM PROGRESSO)
+# 5. ORQUESTRADOR NEXUS HIVE (ISOLADO POR EXECUÇÃO/SESSÃO)
 # ============================================================
 
 ProgressCallback = Callable[[dict[str, Any]], Coroutine[Any, Any, None]]
@@ -366,8 +374,12 @@ class NexusHiveEngine:
         default_gemini_model: str,
         default_openrouter_model: str,
         role_overrides: Optional[dict[str, list[str]]] = None,
+        session_id: Optional[str] = None,
+        owner_user_id: Optional[int] = None,
     ):
         self.invoke_model = invoke_model_fn
+        self.session_id = session_id or f"anon_{uuid.uuid4().hex[:8]}"
+        self.owner_user_id = owner_user_id
         self._sequence_lock = asyncio.Lock()
 
         qwen_model = os.getenv("GROQ_QWEN_MODEL", default_groq_model).strip() or default_groq_model
@@ -382,35 +394,35 @@ class NexusHiveEngine:
                 display_name="Qwen 3.8 27B",
                 provider="groq",
                 model_id=qwen_model,
-                roles=(role_overrides or {}).get("coder", ["Programador principal"]),
+                roles=list((role_overrides or {}).get("coder", ["Programador principal"])),
             ),
             "optimizer": HiveModelSpec(
                 agent_key="optimizer",
                 display_name="GPT OSS 120B",
                 provider="groq",
                 model_id=optimizer_model,
-                roles=(role_overrides or {}).get("optimizer", ["Otimizador e refatorador"]),
+                roles=list((role_overrides or {}).get("optimizer", ["Otimizador e refatorador"])),
             ),
             "quick_fixer": HiveModelSpec(
                 agent_key="quick_fixer",
                 display_name="GPT OSS 20B",
                 provider="groq",
                 model_id=quick_model,
-                roles=(role_overrides or {}).get("quick_fixer", ["Correções rápidas"]),
+                roles=list((role_overrides or {}).get("quick_fixer", ["Correções rápidas"])),
             ),
             "analyst": HiveModelSpec(
                 agent_key="analyst",
                 display_name="Google Gemini",
                 provider="gemini",
                 model_id=gemini_model,
-                roles=(role_overrides or {}).get("analyst", ["Analista independente"]),
+                roles=list((role_overrides or {}).get("analyst", ["Analista independente"])),
             ),
             "auditor": HiveModelSpec(
                 agent_key="auditor",
                 display_name="NVIDIA Nemotron",
                 provider="openrouter",
                 model_id=auditor_model,
-                roles=(role_overrides or {}).get("auditor", ["Auditor final"]),
+                roles=list((role_overrides or {}).get("auditor", ["Auditor final"])),
             ),
         }
 
@@ -437,6 +449,7 @@ class NexusHiveEngine:
                 "agent": agent_label,
                 "status": status,
                 "message": message,
+                "session_id": self.session_id,
             })
 
     def _preserve_existing_code_if_needed(self, previous_output: str, candidate_output: str) -> str:
@@ -509,6 +522,9 @@ class NexusHiveEngine:
                 )
                 await self._emit(on_progress, report_label, dest_msg, "done")
                 return reply_text
+            except asyncio.CancelledError:
+                self._set_status(key, "error", "Cancelado")
+                raise
             except Exception as exc:
                 dt = time.monotonic() - t0
                 spec.elapsed_seconds += dt
@@ -553,7 +569,6 @@ class NexusHiveEngine:
         if quick_out is not None:
             return quick_out
 
-        # Se falhou (e não foi um SKIP limpo), troca o lugar com o Gemini para esta revisão rápida
         if self.agents["quick_fixer"].status == "error":
             gemini_spec = self.agents["analyst"]
             fallback_spec = HiveModelSpec(
@@ -561,7 +576,7 @@ class NexusHiveEngine:
                 display_name=self.agents["quick_fixer"].display_name,
                 provider="gemini",
                 model_id=gemini_spec.model_id,
-                roles=self.agents["quick_fixer"].roles,
+                roles=list(self.agents["quick_fixer"].roles),
             )
             await self._emit(
                 on_progress,
@@ -653,7 +668,7 @@ class NexusHiveEngine:
         is_studio_lite: bool = False,
         on_progress: Optional[ProgressCallback] = None,
     ) -> dict[str, Any]:
-        execution_id = uuid.uuid4().hex[:12]
+        execution_id = f"exec_{self.session_id[:8]}_{uuid.uuid4().hex[:10]}"
         started_at = time.monotonic()
 
         failures_log: list[dict[str, Any]] = []
@@ -664,7 +679,11 @@ class NexusHiveEngine:
         all_improvements: list[str] = []
         all_fixed_errors: list[str] = []
 
-        expects_code = bool("<codigo" in prompt or "```" in prompt or re.search(r"\b(c[oó]digo|script|localscript|modulescript|infjump|jump)\b", prompt, re.I))
+        expects_code = bool(
+            "<codigo" in prompt
+            or "```" in prompt
+            or re.search(r"\b(c[oó]digo|script|localscript|modulescript|infjump|jump)\b", prompt, re.I)
+        )
 
         coder_sys = (
             f"Você é {self.agents['coder'].display_name} ({', '.join(self.agents['coder'].roles)}) no NEXUS HIVE.\n"
@@ -865,7 +884,9 @@ class NexusHiveEngine:
 
             audit_rec = self._parse_audit(audit_raw, tech_errors, failures_log)
             audit_rec.round = round_num
-            approved = bool(current_output.strip()) and (audit_rec.approved or len(tech_errors) == 0 or _has_code_block(current_output))
+            approved = bool(current_output.strip()) and (
+                audit_rec.approved or len(tech_errors) == 0 or _has_code_block(current_output)
+            )
             audit_records.append({
                 "round": audit_rec.round,
                 "technical_valid": audit_rec.technical_valid,
@@ -915,15 +936,15 @@ class NexusHiveEngine:
                 "display_name": spec.display_name,
                 "provider": spec.provider,
                 "model_id": spec.model_id,
-                "roles": spec.roles,
+                "roles": list(spec.roles),
                 "status": spec.status,
                 "current_task": spec.current_task,
                 "elapsed_seconds": round(spec.elapsed_seconds, 2),
                 "requests_count": spec.requests_count,
                 "input_tokens": spec.input_tokens,
                 "output_tokens": spec.output_tokens,
-                "findings": spec.findings,
-                "suggestions": spec.suggestions,
+                "findings": list(spec.findings),
+                "suggestions": list(spec.suggestions),
                 "errors_found": spec.errors_found,
                 "fixes_applied": spec.fixes_applied,
             }
@@ -942,20 +963,23 @@ class NexusHiveEngine:
 
         return {
             "execution_id": execution_id,
+            "session_id": self.session_id,
+            "owner_user_id": self.owner_user_id,
             "approved": approved,
             "honest_notice": honest_notice,
             "final_output": final_output,
-            "improvements": improvements,
-            "fixed_errors": fixed_errors,
+            "improvements": list(improvements),
+            "fixed_errors": list(fixed_errors),
             "control_panel": {
                 "execution_id": execution_id,
+                "session_id": self.session_id,
                 "ephemeral": True,
                 "activity": [agents_panel[k] for k in ("coder", "optimizer", "quick_fixer", "analyst", "auditor")],
                 "analysis": {
-                    "by_agent": {k: v["findings"] + v["suggestions"] for k, v in agents_panel.items()},
+                    "by_agent": {k: list(v["findings"]) + list(v["suggestions"]) for k, v in agents_panel.items()},
                     "total_errors_found": sum(v["errors_found"] for v in agents_panel.values()),
                     "total_fixes_applied": sum(v["fixes_applied"] for v in agents_panel.values()),
-                    "suggestions": improvements,
+                    "suggestions": list(improvements),
                 },
                 "statistics": {
                     "total_elapsed_seconds": round(elapsed_seconds, 2),
@@ -969,14 +993,14 @@ class NexusHiveEngine:
                     "approved": approved,
                     "technical_valid": last_audit.get("technical_valid", False),
                     "latest": last_audit,
-                    "issues_found": last_audit.get("issues_found", []),
-                    "resolved_issues": fixed_errors,
-                    "pending_issues": last_audit.get("pending_issues", []),
-                    "history": audit_records,
+                    "issues_found": list(last_audit.get("issues_found", [])),
+                    "resolved_issues": list(fixed_errors),
+                    "pending_issues": list(last_audit.get("pending_issues", [])),
+                    "history": list(audit_records),
                 },
-                "discussion": all_debates,
-                "code_versions": code_versions,
-                "history": rounds_history,
-                "failures": failures_log,
+                "discussion": list(all_debates),
+                "code_versions": list(code_versions),
+                "history": list(rounds_history),
+                "failures": list(failures_log),
             },
         }
