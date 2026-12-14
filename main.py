@@ -42,6 +42,9 @@ SESSION_SIGNING_SECRET = (
 
 def _clean_url(raw_url: Any, fallback: str) -> str:
     value = str(raw_url or "").strip().strip("`").strip('"').strip("'")
+    md_match = re.match(r"^\[[^\]]*\]\((https?://[^)\s]+)\)$", value)
+    if md_match:
+        value = md_match.group(1).strip()
     if value.startswith("<") and value.endswith(">"):
         value = value[1:-1].strip()
     if not value or any(ch.isspace() for ch in value):
@@ -88,6 +91,7 @@ def _parse_int(value: Any) -> Optional[int]:
 OFFICIAL_GEMINI_BASE = "[https://generativelanguage.googleapis.com/v1beta/models](https://generativelanguage.googleapis.com/v1beta/models)"
 OFFICIAL_OPENROUTER_URL = "[https://openrouter.ai/api/v1/chat/completions](https://openrouter.ai/api/v1/chat/completions)"
 OFFICIAL_GROQ_URL = "[https://api.groq.com/openai/v1/chat/completions](https://api.groq.com/openai/v1/chat/completions)"
+OFFICIAL_POLLINATIONS_URL = "[https://gen.pollinations.ai/v1/chat/completions](https://gen.pollinations.ai/v1/chat/completions)"
 DEFAULT_RENDER_URL = "[https://nexus-cloud-vf72.onrender.com](https://nexus-cloud-vf72.onrender.com)"
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
@@ -109,6 +113,22 @@ OPENROUTER_APP_NAME = (os.getenv("OPENROUTER_APP_NAME", "Nexus Chatbot") or "Nex
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
 GROQ_MODEL = _clean_model(os.getenv("GROQ_MODEL", "openai/gpt-oss-120b"), "openai/gpt-oss-120b")
 GROQ_URL = _clean_url(os.getenv("GROQ_URL", OFFICIAL_GROQ_URL), OFFICIAL_GROQ_URL)
+
+POLLINATIONS_API_KEY = os.getenv("POLLINATIONS_API_KEY", "").strip()
+POLLINATIONS_URL = _clean_url(os.getenv("POLLINATIONS_URL", OFFICIAL_POLLINATIONS_URL), OFFICIAL_POLLINATIONS_URL)
+POLLINATIONS_MODEL = _clean_model(os.getenv("POLLINATIONS_MODEL", ""), "")
+HIVE_POLLINATIONS_MODEL = _clean_model(
+    os.getenv("HIVE_POLLINATIONS_MODEL", POLLINATIONS_MODEL),
+    POLLINATIONS_MODEL,
+)
+HIVE_FLINT_MODEL = _clean_model(
+    os.getenv("HIVE_FLINT_MODEL", "recursive/flint-v1.1:free"),
+    "recursive/flint-v1.1:free",
+)
+HIVE_MUSE_MODEL = _clean_model(
+    os.getenv("HIVE_MUSE_MODEL", "meta/muse-ember-1.1:free"),
+    "meta/muse-ember-1.1:free",
+)
 
 _RAW_ALLOWED_ORIGINS = (os.getenv("ALLOWED_ORIGINS", "*") or "*").strip()
 ALLOWED_ORIGINS: list[str] = ["*"] if _RAW_ALLOWED_ORIGINS == "*" else [
@@ -246,6 +266,10 @@ OPENROUTER_SYSTEM_INSTRUCTION = os.getenv(
 GROQ_SYSTEM_INSTRUCTION = os.getenv(
     "GROQ_SYSTEM_INSTRUCTION",
     "Você é o assistente do NEXUS CHATBOT especializado em Roblox, Luau e Studio Lite. Seja direto e gere código Luau funcional quando solicitado.\n" + SHARED_CODE_RULES,
+)
+POLLINATIONS_SYSTEM_INSTRUCTION = os.getenv(
+    "POLLINATIONS_SYSTEM_INSTRUCTION",
+    "Você é o assistente do NEXUS CHATBOT especializado em Roblox, Luau e Studio Lite. Seja direto, preciso e gere código Luau funcional quando solicitado.\n" + SHARED_CODE_RULES,
 )
 
 USAGE_MEMORY: dict[str, dict[str, Any]] = {}
@@ -617,10 +641,6 @@ class SessionRegistry:
 SESSION_REGISTRY = SessionRegistry()
 
 
-def has_no_expiration(user_id: Optional[int]) -> bool:
-    return user_id is not None and user_id in NO_EXPIRATION_USER_IDS
-
-
 def touch_user_usage(user_id: Optional[int], is_active: bool = True) -> dict[str, Any]:
     now = time.monotonic()
     no_exp = has_no_expiration(user_id)
@@ -780,6 +800,8 @@ def get_provider_name(provider: str) -> str:
         return "NVIDIA Nemotron / OpenRouter"
     if provider == "groq":
         return "Groq"
+    if provider == "pollinations":
+        return "Pollinations"
     return "NEXUS AI"
 
 
@@ -915,17 +937,31 @@ async def ask_gemini(
         "generationConfig": {"temperature": 0.7, "maxOutputTokens": MAX_OUTPUT_TOKENS},
     }
 
-    async with httpx.AsyncClient(timeout=35) as client:
-        resp = await client.post(endpoint, params={"key": GEMINI_API_KEY}, json=payload)
+    try:
+        async with httpx.AsyncClient(timeout=35) as client:
+            resp = await client.post(endpoint, params={"key": GEMINI_API_KEY}, json=payload)
+    except httpx.TimeoutException as exc:
+        raise RuntimeError(f"Gemini timeout: {exc}") from exc
+    except httpx.HTTPError as exc:
+        raise RuntimeError(f"Gemini erro HTTP: {exc}") from exc
 
     if resp.status_code != 200:
         raise RuntimeError(f"Gemini HTTP {resp.status_code}: {resp.text[:200]}")
 
-    result = resp.json()
+    try:
+        result = resp.json()
+    except Exception as exc:
+        raise RuntimeError(f"JSON inválido do Gemini: {exc}") from exc
+
+    if not isinstance(result, dict):
+        raise RuntimeError("Resposta JSON do Gemini inválida.")
+
     cands = result.get("candidates", [])
-    if not cands:
+    if not isinstance(cands, list) or not cands:
         raise RuntimeError("Gemini não retornou candidatos.")
     parts = cands[0].get("content", {}).get("parts", [])
+    if not isinstance(parts, list):
+        raise RuntimeError("Estrutura de parts inválida no Gemini.")
     reply = "\n".join(p.get("text", "") for p in parts if isinstance(p, dict) and p.get("text"))
     if not reply.strip():
         raise RuntimeError("Resposta vazia do Gemini.")
@@ -965,24 +1001,37 @@ async def ask_openrouter(
         "X-Title": OPENROUTER_APP_NAME,
     }
 
-    async with httpx.AsyncClient(timeout=35) as client:
-        resp = await client.post(safe_url, headers=headers, json=payload)
+    try:
+        async with httpx.AsyncClient(timeout=35) as client:
+            resp = await client.post(safe_url, headers=headers, json=payload)
+    except httpx.TimeoutException as exc:
+        raise RuntimeError(f"OpenRouter timeout: {exc}") from exc
+    except httpx.HTTPError as exc:
+        raise RuntimeError(f"OpenRouter erro HTTP: {exc}") from exc
 
     if resp.status_code != 200:
         raise RuntimeError(f"OpenRouter HTTP {resp.status_code}: {resp.text[:200]}")
 
-    result = resp.json()
+    try:
+        result = resp.json()
+    except Exception as exc:
+        raise RuntimeError(f"JSON inválido do OpenRouter: {exc}") from exc
+
+    if not isinstance(result, dict):
+        raise RuntimeError("Resposta JSON do OpenRouter inválida.")
+
     choices = result.get("choices", [])
-    if not choices:
+    if not isinstance(choices, list) or not choices:
         raise RuntimeError("OpenRouter não retornou escolhas.")
-    reply = choices[0].get("message", {}).get("content", "")
+    msg_obj = choices[0].get("message") if isinstance(choices[0], dict) else {}
+    reply = msg_obj.get("content", "") if isinstance(msg_obj, dict) else ""
     if not isinstance(reply, str) or not reply.strip():
         raise RuntimeError("Resposta vazia do OpenRouter.")
 
     usage = result.get("usage") or {}
     return {
         "reply": reply,
-        "model": result.get("model", chosen_model),
+        "model": str(result.get("model") or chosen_model),
         "finish_reason": choices[0].get("finish_reason"),
         "input_tokens": int(usage.get("prompt_tokens") or 0),
         "output_tokens": int(usage.get("completion_tokens") or 0),
@@ -1009,24 +1058,111 @@ async def ask_groq(
     payload = {"model": chosen_model, "messages": messages, "max_completion_tokens": MAX_OUTPUT_TOKENS, "temperature": 0.7, "stream": False}
     headers = {"Authorization": f"Bearer {GROQ_API_KEY}", "Content-Type": "application/json"}
 
-    async with httpx.AsyncClient(timeout=35) as client:
-        resp = await client.post(safe_url, headers=headers, json=payload)
+    try:
+        async with httpx.AsyncClient(timeout=35) as client:
+            resp = await client.post(safe_url, headers=headers, json=payload)
+    except httpx.TimeoutException as exc:
+        raise RuntimeError(f"Groq timeout: {exc}") from exc
+    except httpx.HTTPError as exc:
+        raise RuntimeError(f"Groq erro HTTP: {exc}") from exc
 
     if resp.status_code != 200:
         raise RuntimeError(f"Groq HTTP {resp.status_code}: {resp.text[:200]}")
 
-    result = resp.json()
+    try:
+        result = resp.json()
+    except Exception as exc:
+        raise RuntimeError(f"JSON inválido da Groq: {exc}") from exc
+
+    if not isinstance(result, dict):
+        raise RuntimeError("Resposta JSON da Groq inválida.")
+
     choices = result.get("choices", [])
-    if not choices:
+    if not isinstance(choices, list) or not choices:
         raise RuntimeError("Groq não retornou escolhas.")
-    reply = choices[0].get("message", {}).get("content", "")
+    msg_obj = choices[0].get("message") if isinstance(choices[0], dict) else {}
+    reply = msg_obj.get("content", "") if isinstance(msg_obj, dict) else ""
     if not isinstance(reply, str) or not reply.strip():
         raise RuntimeError("Resposta vazia da Groq.")
 
     usage = result.get("usage") or {}
     return {
         "reply": reply,
-        "model": result.get("model", chosen_model),
+        "model": str(result.get("model") or chosen_model),
+        "finish_reason": choices[0].get("finish_reason"),
+        "input_tokens": int(usage.get("prompt_tokens") or 0),
+        "output_tokens": int(usage.get("completion_tokens") or 0),
+    }
+
+
+async def ask_pollinations(
+    message: str,
+    history: Any,
+    player_context: str,
+    sys_override: Optional[str] = None,
+    model_override: Optional[str] = None,
+) -> dict[str, Any]:
+    api_key = (os.getenv("POLLINATIONS_API_KEY") or POLLINATIONS_API_KEY or "").strip()
+    if not api_key:
+        raise RuntimeError("POLLINATIONS_API_KEY não configurada.")
+
+    configured_model = _clean_model(
+        model_override or os.getenv("HIVE_POLLINATIONS_MODEL") or HIVE_POLLINATIONS_MODEL or POLLINATIONS_MODEL,
+        "",
+    )
+    if not configured_model:
+        raise RuntimeError("HIVE_POLLINATIONS_MODEL / POLLINATIONS_MODEL não configurado.")
+
+    safe_url = _clean_url(os.getenv("POLLINATIONS_URL") or POLLINATIONS_URL, OFFICIAL_POLLINATIONS_URL)
+
+    messages = [{"role": "system", "content": sys_override or POLLINATIONS_SYSTEM_INSTRUCTION}]
+    messages.extend(build_history(history, "pollinations"))
+    prompt = f"INFORMAÇÕES DO AMBIENTE:\n{player_context}\n\nMENSAGEM ATUAL DO USUÁRIO:\n{message}" if player_context else message
+    messages.append({"role": "user", "content": prompt})
+
+    payload = {
+        "model": configured_model,
+        "messages": messages,
+        "max_tokens": MAX_OUTPUT_TOKENS,
+        "temperature": 0.7,
+        "stream": False,
+    }
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+    }
+
+    try:
+        async with httpx.AsyncClient(timeout=35) as client:
+            resp = await client.post(safe_url, headers=headers, json=payload)
+    except httpx.TimeoutException as exc:
+        raise RuntimeError(f"Pollinations timeout: {exc}") from exc
+    except httpx.HTTPError as exc:
+        raise RuntimeError(f"Pollinations erro HTTP: {exc}") from exc
+
+    if resp.status_code != 200:
+        raise RuntimeError(f"Pollinations HTTP {resp.status_code}: {resp.text[:200]}")
+
+    try:
+        result = resp.json()
+    except Exception as exc:
+        raise RuntimeError(f"JSON inválido da Pollinations: {exc}") from exc
+
+    if not isinstance(result, dict):
+        raise RuntimeError("Resposta JSON da Pollinations inválida.")
+
+    choices = result.get("choices", [])
+    if not isinstance(choices, list) or not choices:
+        raise RuntimeError("Pollinations não retornou escolhas.")
+    msg_obj = choices[0].get("message") if isinstance(choices[0], dict) else {}
+    reply = msg_obj.get("content", "") if isinstance(msg_obj, dict) else ""
+    if not isinstance(reply, str) or not reply.strip():
+        raise RuntimeError("Resposta vazia da Pollinations.")
+
+    usage = result.get("usage") or {}
+    return {
+        "reply": reply,
+        "model": str(result.get("model") or configured_model),
         "finish_reason": choices[0].get("finish_reason"),
         "input_tokens": int(usage.get("prompt_tokens") or 0),
         "output_tokens": int(usage.get("completion_tokens") or 0),
@@ -1047,6 +1183,8 @@ async def _call_single_provider(
         return await ask_openrouter(message, history, player_context, sys_override, model_override)
     if provider == "groq":
         return await ask_groq(message, history, player_context, sys_override, model_override)
+    if provider == "pollinations":
+        return await ask_pollinations(message, history, player_context, sys_override, model_override)
     raise ValueError(f"Provedor inválido: {provider}")
 
 
@@ -1074,6 +1212,9 @@ def _build_hive_engine(
         default_groq_model=GROQ_MODEL,
         default_gemini_model=GEMINI_MODEL,
         default_openrouter_model=OPENROUTER_MODEL,
+        default_pollinations_model=HIVE_POLLINATIONS_MODEL,
+        flint_model=HIVE_FLINT_MODEL,
+        muse_model=HIVE_MUSE_MODEL,
         session_id=session_id,
         owner_user_id=owner_user_id,
     )
@@ -1244,7 +1385,7 @@ async def _run_chat_pipeline(
                         "response": final_reply,
                         "answer": final_reply,
                         "provider": "hive",
-                        "provider_name": "NEXUS HIVE (5 Agentes)",
+                        "provider_name": "NEXUS HIVE (7 Agentes)",
                         "model": "multi-agent",
                         "no_expiration": latest_usage["no_expiration"],
                         "remaining_seconds": latest_usage["remaining_seconds"],
