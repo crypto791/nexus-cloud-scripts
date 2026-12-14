@@ -17,12 +17,13 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from hive_engine import (
+    AgentRoleKey,
     HiveModelSpec,
     HiveTaskDetector,
     NexusHiveEngine,
 )
 
-APP_VERSION = "3.6.0"
+APP_VERSION = "3.7.0"
 STUDIO_LITE_PLACE_ID = 10959918411
 NO_EXPIRATION_USER_IDS = {8842541418}
 
@@ -88,11 +89,11 @@ def _parse_int(value: Any) -> Optional[int]:
     return None
 
 
-OFFICIAL_GEMINI_BASE = "[https://generativelanguage.googleapis.com/v1beta/models](https://generativelanguage.googleapis.com/v1beta/models)"
-OFFICIAL_OPENROUTER_URL = "[https://openrouter.ai/api/v1/chat/completions](https://openrouter.ai/api/v1/chat/completions)"
-OFFICIAL_GROQ_URL = "[https://api.groq.com/openai/v1/chat/completions](https://api.groq.com/openai/v1/chat/completions)"
-OFFICIAL_POLLINATIONS_URL = "[https://gen.pollinations.ai/v1/chat/completions](https://gen.pollinations.ai/v1/chat/completions)"
-DEFAULT_RENDER_URL = "[https://nexus-cloud-vf72.onrender.com](https://nexus-cloud-vf72.onrender.com)"
+OFFICIAL_GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
+OFFICIAL_OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
+OFFICIAL_GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
+OFFICIAL_POLLINATIONS_URL = "https://gen.pollinations.ai/v1/chat/completions"
+DEFAULT_RENDER_URL = "https://nexus-cloud-vf72.onrender.com"
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 GEMINI_MODEL = _clean_model(os.getenv("GEMINI_MODEL", "gemini-2.5-flash"), "gemini-2.5-flash")
@@ -143,13 +144,13 @@ MAX_OUTPUT_TOKENS = 8192
 MAX_HISTORY = 30
 
 DEFAULT_PROVIDER = (os.getenv("DEFAULT_PROVIDER", "groq") or "groq").strip().lower()
-if DEFAULT_PROVIDER not in ("gemini", "openrouter", "groq"):
+if DEFAULT_PROVIDER not in ("gemini", "openrouter", "groq", "pollinations"):
     DEFAULT_PROVIDER = "groq"
 
 
 def get_available_providers() -> list[str]:
     ordered: list[str] = []
-    for p in (DEFAULT_PROVIDER, "groq", "gemini", "openrouter"):
+    for p in (DEFAULT_PROVIDER, "groq", "gemini", "openrouter", "pollinations"):
         if p in ordered:
             continue
         if p == "groq" and GROQ_API_KEY:
@@ -157,6 +158,8 @@ def get_available_providers() -> list[str]:
         elif p == "gemini" and GEMINI_API_KEY:
             ordered.append(p)
         elif p == "openrouter" and OPENROUTER_API_KEY:
+            ordered.append(p)
+        elif p == "pollinations" and POLLINATIONS_API_KEY and (HIVE_POLLINATIONS_MODEL or POLLINATIONS_MODEL):
             ordered.append(p)
     return ordered
 
@@ -202,7 +205,7 @@ REGRAS GERAIS:
 
 REGRA DE SKIP E FOCO DO PEDIDO:
 - Apenas agentes intermediários de refinamento/revisão podem responder SKIP quando não houver alteração necessária; o código já gerado deve seguir intacto no estado atual.
-- Qwen (criador principal) e NVIDIA (auditoria final) NUNCA devem responder apenas SKIP.
+- O criador inicial e o auditor final NUNCA devem responder apenas SKIP.
 - Quando o pedido for visual/estético ("bonito", "mais bonito", "embelezar", "visual", "design", "layout", "aparencia"), foque em embelezar o visual e não tente caçar "bugs" imaginários no que já funciona.
 
 EXCLUSÃO DE CÓDIGOS (QUANDO acao="injetar"):
@@ -280,6 +283,16 @@ def _is_beautify_request(text: str) -> bool:
         re.search(
             r"\b(bonit[oa]|mais bonit[oa]|embelez\w*|lind[oa]|est[eé]tic\w*|visual|design|layout|modern\w*|caprich\w*|polid\w*|apar[eê]ncia)\b",
             text or "",
+            re.I,
+        )
+    )
+
+
+def _is_simple_greeting(text: str) -> bool:
+    return bool(
+        re.match(
+            r"^\s*(oi+|ol[aá]+|opa|eai|e a[ií]|salve|fala|bom dia|boa tarde|boa noite|tudo bem\??|tudo bom\??|como vai\??|valeu|obrigad[oa]|vlw|blz|beleza)\s*[!.?]*\s*$",
+            (text or "").strip(),
             re.I,
         )
     )
@@ -686,6 +699,13 @@ app.add_middleware(
 )
 
 
+class SelectedAgentItem(BaseModel):
+    agent_key: Optional[str] = None
+    provider: Optional[Literal["gemini", "openrouter", "groq", "pollinations"]] = None
+    model_id: Optional[str] = None
+    role: Optional[str] = None
+
+
 class ChatRequest(BaseModel):
     message: str = Field(min_length=1, max_length=MAX_MESSAGE_LENGTH)
     code_mode: Optional[Literal["inject", "create"]] = "inject"
@@ -700,7 +720,10 @@ class ChatRequest(BaseModel):
     context: Optional[Any] = None
     player: Optional[Any] = None
     history: Optional[list] = None
-    provider: Optional[Literal["gemini", "openrouter", "groq"]] = None
+    provider: Optional[Literal["gemini", "openrouter", "groq", "pollinations"]] = None
+    agent_count: Optional[int] = Field(default=7, ge=1, le=7)
+    selected_agents: Optional[list[SelectedAgentItem]] = None
+    primary_agent: Optional[str] = None
 
 
 class SessionHeartbeatRequest(BaseModel):
@@ -801,7 +824,7 @@ def get_provider_name(provider: str) -> str:
     if provider == "groq":
         return "Groq"
     if provider == "pollinations":
-        return "Pollinations"
+        return "Claude / Pollinations"
     return "NEXUS AI"
 
 
@@ -826,6 +849,11 @@ async def get_config():
             "gemini": {"name": "Google Gemini", "available": bool(GEMINI_API_KEY), "model": GEMINI_MODEL},
             "openrouter": {"name": "NVIDIA Nemotron / OpenRouter", "available": bool(OPENROUTER_API_KEY), "model": OPENROUTER_MODEL},
             "groq": {"name": "Groq", "available": bool(GROQ_API_KEY), "model": GROQ_MODEL},
+            "pollinations": {
+                "name": "Claude / Pollinations",
+                "available": bool(POLLINATIONS_API_KEY and (HIVE_POLLINATIONS_MODEL or POLLINATIONS_MODEL)),
+                "model": HIVE_POLLINATIONS_MODEL or POLLINATIONS_MODEL,
+            },
         },
     }
 
@@ -1193,6 +1221,9 @@ def _build_hive_engine(
     player_context: str,
     session_id: str,
     owner_user_id: Optional[int],
+    active_agent_keys: Optional[list[AgentRoleKey]] = None,
+    role_overrides: Optional[dict[str, list[str]]] = None,
+    custom_specs: Optional[dict[str, dict[str, Any]]] = None,
 ) -> NexusHiveEngine:
     isolated_history = [dict(m) for m in history]
     isolated_ctx = str(player_context)
@@ -1215,6 +1246,9 @@ def _build_hive_engine(
         default_pollinations_model=HIVE_POLLINATIONS_MODEL,
         flint_model=HIVE_FLINT_MODEL,
         muse_model=HIVE_MUSE_MODEL,
+        role_overrides=role_overrides,
+        active_agent_keys=active_agent_keys,
+        custom_specs=custom_specs,
         session_id=session_id,
         owner_user_id=owner_user_id,
     )
@@ -1233,6 +1267,87 @@ def _extract_hive_steps(hive_result: dict[str, Any]) -> list[dict[str, str]]:
                     "message": f"{item.get('current_task') or item.get('status')}",
                 })
     return steps
+
+
+def _resolve_agent_selection(
+    data: ChatRequest,
+    agent_count: int,
+) -> tuple[list[AgentRoleKey], dict[str, list[str]], dict[str, dict[str, Any]], Optional[dict[str, Any]]]:
+    valid_keys: list[AgentRoleKey] = [
+        "coder", "optimizer", "quick_fixer", "flint", "muse", "analyst", "auditor"
+    ]
+    provider_to_default_key: dict[str, AgentRoleKey] = {
+        "groq": "coder",
+        "pollinations": "quick_fixer",
+        "openrouter": "flint",
+        "gemini": "analyst",
+    }
+
+    active_keys: list[AgentRoleKey] = []
+    role_overrides: dict[str, list[str]] = {}
+    custom_specs: dict[str, dict[str, Any]] = {}
+    chosen_entries: list[dict[str, Any]] = []
+
+    if isinstance(data.selected_agents, list) and len(data.selected_agents) > 0:
+        for raw_item in data.selected_agents[:agent_count]:
+            k_raw = (raw_item.agent_key or "").strip().lower()
+            prov = (raw_item.provider or "").strip().lower()
+            role = (raw_item.role or "").strip()
+            mid = (raw_item.model_id or "").strip()
+
+            key: Optional[AgentRoleKey] = None
+            if k_raw in valid_keys:
+                key = k_raw  # type: ignore[assignment]
+            elif prov in provider_to_default_key:
+                candidate = provider_to_default_key[prov]
+                if candidate not in active_keys:
+                    key = candidate
+
+            if key is None:
+                for fallback_k in valid_keys:
+                    if fallback_k not in active_keys:
+                        key = fallback_k
+                        break
+
+            if key is not None and key not in active_keys:
+                active_keys.append(key)
+                if role:
+                    role_overrides[key] = [role]
+                spec_patch: dict[str, Any] = {}
+                if prov in ("gemini", "openrouter", "groq", "pollinations"):
+                    spec_patch["provider"] = prov
+                if mid:
+                    spec_patch["model_id"] = mid
+                if role:
+                    spec_patch["roles"] = [role]
+                if spec_patch:
+                    custom_specs[key] = spec_patch
+                chosen_entries.append({
+                    "agent_key": key,
+                    "provider": prov,
+                    "model_id": mid,
+                    "role": role,
+                })
+
+    if not active_keys:
+        active_keys = valid_keys[:agent_count]
+        for k in active_keys:
+            chosen_entries.append({"agent_key": k, "provider": "", "model_id": "", "role": ""})
+
+    primary_target = (data.primary_agent or "").strip().lower()
+    primary_entry: Optional[dict[str, Any]] = None
+    for ent in chosen_entries:
+        if (
+            (primary_target and ent["agent_key"].lower() == primary_target)
+            or (primary_target and ent["provider"].lower() == primary_target)
+            or ("principal" in ent["role"].lower())
+        ):
+            primary_entry = ent
+            break
+    if primary_entry is None:
+        primary_entry = chosen_entries[0]
+
+    return active_keys, role_overrides, custom_specs, primary_entry
 
 
 async def _run_chat_pipeline(
@@ -1311,9 +1426,22 @@ async def _run_chat_pipeline(
             "version": APP_VERSION,
         }
 
+    requested_count = _parse_int(data.agent_count)
+    agent_count = max(1, min(7, requested_count if requested_count is not None else 7))
+    active_agent_keys, role_overrides, custom_specs, primary_entry = _resolve_agent_selection(data, agent_count)
+
     beautify_mode = _is_beautify_request(data.message)
     detection = HiveTaskDetector.detect(data.message)
-    use_hive = bool(data.feedback_negative) or beautify_mode or (detection.get("mode") == "hive")
+    is_forced_hive = bool(re.match(r"^/hive(\s|$)", (data.message or "").strip(), re.I))
+    is_forced_normal = bool(re.match(r"^/normal(\s|$)", (data.message or "").strip(), re.I))
+    simple_greeting = _is_simple_greeting(data.message)
+
+    if is_forced_normal or agent_count <= 1 or (primary_entry is not None and simple_greeting and not is_forced_hive):
+        use_hive = False
+    elif is_forced_hive:
+        use_hive = True
+    else:
+        use_hive = bool(data.feedback_negative) or beautify_mode or (detection.get("mode") == "hive")
 
     effective_prompt = str(detection.get("prompt") or data.message)
     if beautify_mode:
@@ -1347,6 +1475,9 @@ async def _run_chat_pipeline(
                         player_context=player_context,
                         session_id=sess.session_id,
                         owner_user_id=sess.user_id,
+                        active_agent_keys=active_agent_keys,
+                        role_overrides=role_overrides,
+                        custom_specs=custom_specs,
                     )
                     hive_res = await engine.execute(
                         prompt=effective_prompt,
@@ -1369,6 +1500,7 @@ async def _run_chat_pipeline(
                             "session_id": sess.session_id,
                             "execution_id": hive_res.get("execution_id"),
                             "provider": "hive",
+                            "agent_count": len(active_agent_keys),
                             "approved": hive_res.get("approved"),
                         },
                     )
@@ -1379,13 +1511,14 @@ async def _run_chat_pipeline(
                         "session_id": sess.session_id,
                         "session_token": sess.session_token,
                         "mode": "hive_beautify" if beautify_mode else ("hive_relay" if data.feedback_negative else "hive"),
+                        "agent_count": len(active_agent_keys),
                         "hive_steps": steps,
                         "hive_panel": hive_res.get("control_panel"),
                         "reply": final_reply,
                         "response": final_reply,
                         "answer": final_reply,
                         "provider": "hive",
-                        "provider_name": "NEXUS HIVE (7 Agentes)",
+                        "provider_name": f"NEXUS HIVE ({len(active_agent_keys)} Agentes)",
                         "model": "multi-agent",
                         "no_expiration": latest_usage["no_expiration"],
                         "remaining_seconds": latest_usage["remaining_seconds"],
@@ -1393,18 +1526,28 @@ async def _run_chat_pipeline(
                         "version": APP_VERSION,
                     }
 
+                primary_prov = (primary_entry or {}).get("provider") or ""
+                primary_model = (primary_entry or {}).get("model_id") or None
+
                 candidates: list[str] = []
-                for p in (data.provider, DEFAULT_PROVIDER, "groq", "gemini", "openrouter"):
+                for p in (primary_prov, data.provider, DEFAULT_PROVIDER, "groq", "gemini", "openrouter", "pollinations"):
                     if p and p in available and p not in candidates:
                         candidates.append(p)
 
                 errors: list[str] = []
                 for prov in candidates:
                     prov_name = get_provider_name(prov)
+                    chosen_model_arg = primary_model if prov == primary_prov else None
                     if on_progress:
                         await _emit_isolated({"agent": prov_name, "status": "running", "message": f"{prov_name} respondendo..."})
                     try:
-                        res = await _call_single_provider(prov, effective_prompt, effective_history, player_context)
+                        res = await _call_single_provider(
+                            prov,
+                            effective_prompt,
+                            effective_history,
+                            player_context,
+                            model_override=chosen_model_arg,
+                        )
                         reply = res["reply"]
                         await SESSION_REGISTRY.append_turn_and_result(
                             sess,
@@ -1423,6 +1566,7 @@ async def _run_chat_pipeline(
                             "session_id": sess.session_id,
                             "session_token": sess.session_token,
                             "mode": "normal",
+                            "agent_count": 1,
                             "hive_steps": [{"agent": prov_name, "status": "done", "message": f"{prov_name} respondeu."}],
                             "reply": reply,
                             "response": reply,
