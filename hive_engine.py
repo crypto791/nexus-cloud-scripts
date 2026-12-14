@@ -7,9 +7,19 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any, Callable, Coroutine, Literal, Optional
 
-ProviderName = Literal["gemini", "openrouter", "groq"]
-AgentRoleKey = Literal["coder", "optimizer", "quick_fixer", "analyst", "auditor"]
+ProviderName = Literal["gemini", "openrouter", "groq", "pollinations"]
+AgentRoleKey = Literal["coder", "optimizer", "quick_fixer", "flint", "muse", "analyst", "auditor"]
 AgentActivityStatus = Literal["idle", "running", "waiting", "done", "error", "skipped"]
+
+AGENT_SEQUENCE: tuple[AgentRoleKey, ...] = (
+    "coder",
+    "optimizer",
+    "quick_fixer",
+    "flint",
+    "muse",
+    "analyst",
+    "auditor",
+)
 
 
 def _is_skip_text(text: Optional[str]) -> bool:
@@ -18,7 +28,7 @@ def _is_skip_text(text: Optional[str]) -> bool:
     cleaned = text.strip().strip("`").strip()
     return bool(
         re.match(
-            r"^\[?\s*(SKIP|NO_CHANGE|SEM_ALTERACAO|SEM_ALTERAÇÃO|NADA_A_ALTERAR)\s*\]?$",
+            r"^\[?\s*(SKIP\vert{}NO_CHANGE\vert{}SEM_ALTERACAO\vert{}SEM_ALTERAÇÃO\vert{}NADA_A_ALTERAR)\s*\]?$",
             cleaned,
             re.I,
         )
@@ -331,20 +341,33 @@ def validate_code_structure(text: str, expects_code: bool, is_studio_lite: bool)
             f"Tags <codigo> desbalanceadas ({len(open_tags)} aberturas para {len(close_tags)} fechamentos)."
         )
 
-    if expects_code and len(open_tags) == 0:
-        errors.append("Nenhum bloco <codigo> encontrado na resposta.")
+    full_blocks = re.findall(r"<codigo\b([^>]*)>(.*?)</codigo>", cleaned, flags=re.DOTALL | re.I)
+    if len(full_blocks) != len(open_tags):
+        errors.append("Um ou mais blocos <codigo> estão incompletos ou malformados.")
 
-    for attrs in open_tags:
+    if expects_code and len(full_blocks) == 0:
+        errors.append("Nenhum bloco <codigo> completo encontrado na resposta.")
+
+    for attrs, body in full_blocks:
+        nome_match = re.search(r'\bnome\s*=\s*"([^"]+)"', attrs, flags=re.I)
         tipo_match = re.search(r'\btipo\s*=\s*"([^"]+)"', attrs, flags=re.I)
         dest_match = re.search(r'\bdestino\s*=\s*"([^"]+)"', attrs, flags=re.I)
         acao_match = re.search(r'\bacao\s*=\s*"([^"]+)"', attrs, flags=re.I)
 
-        if not tipo_match or not dest_match or not acao_match:
-            errors.append("Bloco <codigo> sem atributos obrigatórios (destino, tipo, nome, acao).")
+        if not nome_match or not tipo_match or not dest_match or not acao_match:
+            errors.append("Bloco <codigo> sem atributos obrigatórios completos (nome, tipo, destino, acao).")
             continue
 
-        tipo = tipo_match.group(1)
-        destino = dest_match.group(1)
+        if not (body or "").strip():
+            errors.append(f"Bloco <codigo nome=\"{nome_match.group(1)}\"> está vazio.")
+            continue
+
+        tipo = tipo_match.group(1).strip()
+        destino = dest_match.group(1).strip()
+        acao = acao_match.group(1).strip()
+
+        if acao not in ("injetar", "criar"):
+            errors.append(f"Ação inválida '{acao}' no bloco <codigo> (use 'injetar' ou 'criar').")
 
         if not is_studio_lite:
             if tipo != "LocalScript":
@@ -358,7 +381,7 @@ def validate_code_structure(text: str, expects_code: bool, is_studio_lite: bool)
 
 
 # ============================================================
-# 5. ORQUESTRADOR NEXUS HIVE (ISOLADO POR EXECUÇÃO/SESSÃO)
+# 5. ORQUESTRADOR NEXUS HIVE (7 AGENTES ISOLADOS POR EXECUÇÃO)
 # ============================================================
 
 ProgressCallback = Callable[[dict[str, Any]], Coroutine[Any, Any, None]]
@@ -373,6 +396,9 @@ class NexusHiveEngine:
         default_groq_model: str,
         default_gemini_model: str,
         default_openrouter_model: str,
+        default_pollinations_model: str = "",
+        flint_model: Optional[str] = None,
+        muse_model: Optional[str] = None,
         role_overrides: Optional[dict[str, list[str]]] = None,
         session_id: Optional[str] = None,
         owner_user_id: Optional[int] = None,
@@ -382,11 +408,26 @@ class NexusHiveEngine:
         self.owner_user_id = owner_user_id
         self._sequence_lock = asyncio.Lock()
 
-        qwen_model = os.getenv("GROQ_QWEN_MODEL", default_groq_model).strip() or default_groq_model
-        optimizer_model = os.getenv("GROQ_OPTIMIZER_MODEL", default_groq_model).strip() or default_groq_model
-        quick_model = os.getenv("GROQ_QUICK_MODEL", default_groq_model).strip() or default_groq_model
-        gemini_model = os.getenv("HIVE_GEMINI_MODEL", default_gemini_model).strip() or default_gemini_model
-        auditor_model = os.getenv("HIVE_OPENROUTER_MODEL", default_openrouter_model).strip() or default_openrouter_model
+        qwen_model = (os.getenv("GROQ_QWEN_MODEL") or default_groq_model or "").strip() or default_groq_model
+        optimizer_model = (os.getenv("GROQ_OPTIMIZER_MODEL") or default_groq_model or "").strip() or default_groq_model
+        claude_model = (
+            os.getenv("HIVE_POLLINATIONS_MODEL")
+            or os.getenv("POLLINATIONS_MODEL")
+            or default_pollinations_model
+            or ""
+        ).strip()
+        resolved_flint_model = (
+            flint_model
+            or os.getenv("HIVE_FLINT_MODEL")
+            or "recursive/flint-v1.1:free"
+        ).strip() or "recursive/flint-v1.1:free"
+        resolved_muse_model = (
+            muse_model
+            or os.getenv("HIVE_MUSE_MODEL")
+            or "meta/muse-ember-1.1:free"
+        ).strip() or "meta/muse-ember-1.1:free"
+        gemini_model = (os.getenv("HIVE_GEMINI_MODEL") or default_gemini_model or "").strip() or default_gemini_model
+        auditor_model = (os.getenv("HIVE_OPENROUTER_MODEL") or default_openrouter_model or "").strip() or default_openrouter_model
 
         self.agents: dict[AgentRoleKey, HiveModelSpec] = {
             "coder": HiveModelSpec(
@@ -394,40 +435,55 @@ class NexusHiveEngine:
                 display_name="Qwen 3.8 27B",
                 provider="groq",
                 model_id=qwen_model,
-                roles=list((role_overrides or {}).get("coder", ["Programador principal"])),
+                roles=list((role_overrides or {}).get("coder", ["Coder"])),
             ),
             "optimizer": HiveModelSpec(
                 agent_key="optimizer",
                 display_name="GPT OSS 120B",
                 provider="groq",
                 model_id=optimizer_model,
-                roles=list((role_overrides or {}).get("optimizer", ["Otimizador e refatorador"])),
+                roles=list((role_overrides or {}).get("optimizer", ["Optimizer"])),
             ),
             "quick_fixer": HiveModelSpec(
                 agent_key="quick_fixer",
-                display_name="GPT OSS 20B",
-                provider="groq",
-                model_id=quick_model,
-                roles=list((role_overrides or {}).get("quick_fixer", ["Correções rápidas"])),
+                display_name="Claude",
+                provider="pollinations",
+                model_id=claude_model,
+                roles=list((role_overrides or {}).get("quick_fixer", ["Quick Fixer"])),
+            ),
+            "flint": HiveModelSpec(
+                agent_key="flint",
+                display_name="Flint 1.1",
+                provider="openrouter",
+                model_id=resolved_flint_model,
+                roles=list((role_overrides or {}).get("flint", ["Revisor técnico"])),
+            ),
+            "muse": HiveModelSpec(
+                agent_key="muse",
+                display_name="Muse Ember 1.1",
+                provider="openrouter",
+                model_id=resolved_muse_model,
+                roles=list((role_overrides or {}).get("muse", ["Revisor de implementação"])),
             ),
             "analyst": HiveModelSpec(
                 agent_key="analyst",
                 display_name="Google Gemini",
                 provider="gemini",
                 model_id=gemini_model,
-                roles=list((role_overrides or {}).get("analyst", ["Analista independente"])),
+                roles=list((role_overrides or {}).get("analyst", ["Analyst"])),
             ),
             "auditor": HiveModelSpec(
                 agent_key="auditor",
                 display_name="NVIDIA Nemotron",
                 provider="openrouter",
                 model_id=auditor_model,
-                roles=list((role_overrides or {}).get("auditor", ["Auditor final"])),
+                roles=list((role_overrides or {}).get("auditor", ["Auditor"])),
             ),
         }
 
         self.limiters: dict[ProviderName, ProviderRateLimiter] = {
             "groq": ProviderRateLimiter(min_interval_seconds=0.15, max_retries=2),
+            "pollinations": ProviderRateLimiter(min_interval_seconds=0.15, max_retries=2),
             "gemini": ProviderRateLimiter(min_interval_seconds=0.15, max_retries=2),
             "openrouter": ProviderRateLimiter(min_interval_seconds=0.20, max_retries=2),
         }
@@ -458,6 +514,23 @@ class NexusHiveEngine:
             preserved = "\n\n".join(prev_blocks)
             return f"{candidate_output.strip()}\n\n{preserved}".strip()
         return candidate_output
+
+    def _build_stage_user_prompt(
+        self,
+        *,
+        prompt: str,
+        environment_context: str,
+        current_output: str,
+        stage_notes: list[str],
+        stage_header: str,
+    ) -> str:
+        notes_text = "\n".join(f"- {n}" for n in stage_notes) if stage_notes else "- Nenhuma observação anterior registrada."
+        return (
+            f"AMBIENTE:\n{environment_context}\n\n"
+            f"SOLICITAÇÃO ORIGINAL:\n{prompt}\n\n"
+            f"RESUMO DAS ETAPAS ANTERIORES:\n{notes_text}\n\n"
+            f"{stage_header}:\n{current_output}"
+        )
 
     async def _call_agent_safe(
         self,
@@ -493,7 +566,7 @@ class NexusHiveEngine:
                     _run_once,
                     timeout_seconds=40.0,
                     failures_log=failures_log,
-                    label=f"{report_label} ({spec.model_id}) - {task_label}",
+                    label=f"{report_label} ({spec.model_id or 'unconfigured'}) - {task_label}",
                 )
                 dt = time.monotonic() - t0
                 spec.elapsed_seconds += dt
@@ -529,16 +602,21 @@ class NexusHiveEngine:
                 dt = time.monotonic() - t0
                 spec.elapsed_seconds += dt
                 spec.requests_count += 1
+                spec.errors_found += 1
+                err_short = str(exc)[:300]
+                spec.findings.append(f"Erro em '{task_label}': {err_short}")
                 self._set_status(key, "error", f"Falha: {task_label}")
                 failures_log.append({
                     "agent": report_label,
+                    "agent_key": key,
+                    "provider": spec.provider,
                     "model": spec.model_id,
                     "task": task_label,
-                    "error": str(exc)[:300],
+                    "error": err_short,
                     "timestamp": time.time(),
                 })
                 dest_msg = (
-                    f"{report_label} teve falha, passando para o próximo da fila ({next_label})..."
+                    f"{report_label} teve falha ({err_short[:120]}), passando para o próximo da fila ({next_label})..."
                     if next_label
                     else f"{report_label} teve falha na etapa."
                 )
@@ -555,19 +633,43 @@ class NexusHiveEngine:
         on_progress: Optional[ProgressCallback] = None,
         next_label: Optional[str] = None,
     ) -> Optional[str]:
-        quick_out = await self._call_agent_safe(
-            "quick_fixer",
-            system_prompt,
-            user_prompt,
-            "Revisando falhas e detalhes",
-            failures_log,
-            on_progress=on_progress,
-            next_label=next_label,
-            required=False,
-            allow_skip=True,
-        )
-        if quick_out is not None:
-            return quick_out
+        claude_spec = self.agents["quick_fixer"]
+        if not (claude_spec.model_id or "").strip():
+            err_msg = "HIVE_POLLINATIONS_MODEL / POLLINATIONS_MODEL não configurado para Claude (Pollinations)."
+            claude_spec.requests_count += 1
+            claude_spec.errors_found += 1
+            claude_spec.findings.append(err_msg)
+            self._set_status("quick_fixer", "error", "Claude não configurado")
+            failures_log.append({
+                "agent": claude_spec.display_name,
+                "agent_key": "quick_fixer",
+                "provider": "pollinations",
+                "model": "",
+                "task": "Correções rápidas via Claude (Pollinations)",
+                "error": err_msg,
+                "timestamp": time.time(),
+            })
+            await self._emit(
+                on_progress,
+                claude_spec.display_name,
+                f"Claude sem modelo configurado; usando Gemini como fallback para correção rápida...",
+                "error",
+            )
+            quick_out = None
+        else:
+            quick_out = await self._call_agent_safe(
+                "quick_fixer",
+                system_prompt,
+                user_prompt,
+                "Analisando e corrigindo problemas rápidos",
+                failures_log,
+                on_progress=on_progress,
+                next_label=next_label,
+                required=False,
+                allow_skip=True,
+            )
+            if quick_out is not None:
+                return quick_out
 
         if self.agents["quick_fixer"].status == "error":
             gemini_spec = self.agents["analyst"]
@@ -581,22 +683,25 @@ class NexusHiveEngine:
             await self._emit(
                 on_progress,
                 self.agents["quick_fixer"].display_name,
-                f"GPT OSS 20B falhou; assumindo revisão rápida com {gemini_spec.display_name}...",
+                f"Claude falhou ou não está configurado; executando fallback da etapa rápida com {gemini_spec.display_name}...",
                 "running",
             )
-            return await self._call_agent_safe(
+            fallback_out = await self._call_agent_safe(
                 "quick_fixer",
                 system_prompt,
                 user_prompt,
-                "Revisão rápida via Gemini",
+                "Fallback correção rápida via Gemini",
                 failures_log,
                 on_progress=on_progress,
                 next_label=next_label,
                 required=False,
                 allow_skip=True,
                 spec_override=fallback_spec,
-                label_override=f"{self.agents['quick_fixer'].display_name} (Gemini)",
+                label_override=f"{self.agents['quick_fixer'].display_name} (Fallback Gemini)",
             )
+            if fallback_out is not None:
+                self._set_status("quick_fixer", "done", "Fallback correção rápida via Gemini")
+            return fallback_out
 
         return None
 
@@ -612,27 +717,33 @@ class NexusHiveEngine:
             return AuditRecord(
                 round=0,
                 technical_valid=tech_ok,
-                approved=tech_ok,
-                issues_found=list(technical_errors),
+                approved=False,
+                issues_found=list(technical_errors) + ["Auditor não retornou resposta válida."],
                 resolved_issues=[],
-                pending_issues=list(technical_errors),
-                summary="Auditoria concluída com base na validação técnica.",
+                pending_issues=list(technical_errors) + ["Auditoria final não concluída."],
+                summary="Reprovado/pendente: auditoria final não retornou resposta.",
             )
 
         try:
             match = re.search(r"\{[\s\S]*\}", raw_text)
-            data = json.loads(match.group(0) if match else raw_text)
+            if not match:
+                raise ValueError("JSON não encontrado na resposta do auditor.")
+            data = json.loads(match.group(0))
+            if not isinstance(data, dict) or "approved" not in data:
+                raise ValueError("Campo obrigatório 'approved' ausente no JSON da auditoria.")
+
             pending = [str(x) for x in (data.get("pending_issues") or data.get("pendingIssues") or [])]
             found = [str(x) for x in (data.get("issues_found") or data.get("issuesFound") or [])]
             resolved = [str(x) for x in (data.get("resolved_issues") or data.get("resolvedIssues") or [])]
 
             all_found = list(dict.fromkeys(technical_errors + found))
             all_pending = list(dict.fromkeys(technical_errors + pending))
-            approved = bool(data.get("approved")) and tech_ok and len(all_pending) == 0
+            explicit_approved = bool(data.get("approved"))
+            approved = explicit_approved and tech_ok and len(all_pending) == 0
 
             summary = str(
                 data.get("summary")
-                or ("Aprovado na auditoria técnica e semântica." if approved else "Problemas pendentes identificados.")
+                or ("Aprovado na auditoria técnica e semântica." if approved else "Reprovado ou com pendências na auditoria.")
             )
             return AuditRecord(
                 round=0,
@@ -644,20 +755,25 @@ class NexusHiveEngine:
                 summary=summary,
             )
         except Exception as exc:
+            err_msg = f"Falha ao validar JSON da auditoria: {exc}"
+            self.agents["auditor"].errors_found += 1
+            self.agents["auditor"].findings.append(err_msg)
             failures_log.append({
                 "agent": "NVIDIA Nemotron",
+                "agent_key": "auditor",
+                "provider": "openrouter",
                 "task": "Parse da auditoria",
-                "error": f"Falha ao ler JSON da auditoria: {exc}",
+                "error": err_msg[:300],
                 "timestamp": time.time(),
             })
             return AuditRecord(
                 round=0,
                 technical_valid=tech_ok,
-                approved=tech_ok,
-                issues_found=list(technical_errors),
+                approved=False,
+                issues_found=list(technical_errors) + [err_msg],
                 resolved_issues=[],
-                pending_issues=list(technical_errors),
-                summary=raw_text[:250],
+                pending_issues=list(technical_errors) + ["JSON da auditoria inválido."],
+                summary=f"Auditoria inválida: {err_msg[:200]}",
             )
 
     async def execute(
@@ -678,6 +794,7 @@ class NexusHiveEngine:
         code_versions: list[dict[str, Any]] = []
         all_improvements: list[str] = []
         all_fixed_errors: list[str] = []
+        stage_notes: list[str] = []
 
         expects_code = bool(
             "<codigo" in prompt
@@ -685,19 +802,20 @@ class NexusHiveEngine:
             or re.search(r"\b(c[oó]digo|script|localscript|modulescript|infjump|jump)\b", prompt, re.I)
         )
 
+        # 1. Coder (Qwen 3.8 27B - Groq)
         coder_sys = (
             f"Você é {self.agents['coder'].display_name} ({', '.join(self.agents['coder'].roles)}) no NEXUS HIVE.\n"
             "Você é o criador principal: NÃO responda apenas SKIP. Sempre gere a implementação/resposta inicial completa.\n"
             "Se o usuário pedir código ou sistema, use os blocos <codigo> conforme as regras.\n\n"
             + base_code_rules
         )
-        coder_usr = f"AMBIENTE:\n{environment_context}\n\nSOLICITAÇÃO:\n{prompt}"
+        coder_usr = f"AMBIENTE:\n{environment_context}\n\nSOLICITAÇÃO ORIGINAL:\n{prompt}"
 
         draft = await self._call_agent_safe(
             "coder",
             coder_sys,
             coder_usr,
-            "Criando base inicial",
+            "Criando solução inicial",
             failures_log,
             on_progress=on_progress,
             next_label="GPT OSS 120B",
@@ -736,6 +854,7 @@ class NexusHiveEngine:
             )
 
         current_output = draft
+        stage_notes.append(f"1. Coder ({self.agents['coder'].display_name}): criou a solução inicial.")
         code_versions.append({
             "version": 1,
             "round": 0,
@@ -751,35 +870,39 @@ class NexusHiveEngine:
         for round_num in range(1, self.MAX_AUDIT_CYCLES + 1):
             rounds_executed = round_num
 
+            # 2. Optimizer (GPT OSS 120B - Groq)
             opt_sys = (
                 f"Você é {self.agents['optimizer'].display_name} ({', '.join(self.agents['optimizer'].roles)}) no NEXUS HIVE.\n"
-                "Receba a saída da etapa anterior, melhore apenas se houver ganho real, "
-                "e devolva a versão completa (mantendo blocos <codigo> íntegros se houver).\n"
+                "Receba a saída da etapa anterior, melhore apenas se houver ganho real de performance/clareza, "
+                "preservando melhorias e blocos <codigo> existentes.\n"
                 "Se não precisar mexer, responda apenas SKIP.\n\n"
                 + base_code_rules
             )
-            opt_usr = (
-                f"AMBIENTE:\n{environment_context}\n\n"
-                f"SOLICITAÇÃO:\n{prompt}\n\n"
-                f"SAÍDA DA ETAPA ANTERIOR:\n{current_output}"
+            opt_usr = self._build_stage_user_prompt(
+                prompt=prompt,
+                environment_context=environment_context,
+                current_output=current_output,
+                stage_notes=stage_notes,
+                stage_header="CÓDIGO E RESPOSTA ATUAIS PARA OTIMIZAÇÃO",
             )
             opt_out = await self._call_agent_safe(
                 "optimizer",
                 opt_sys,
                 opt_usr,
-                "Refinando e otimizando",
+                "Otimizando código e estrutura",
                 failures_log,
                 on_progress=on_progress,
-                next_label="GPT OSS 20B",
+                next_label="Claude",
                 required=False,
                 allow_skip=True,
             )
             if opt_out:
                 current_output = self._preserve_existing_code_if_needed(current_output, opt_out)
-                msg = f"Rodada {round_num}: refinado por {self.agents['optimizer'].display_name}."
+                msg = f"Rodada {round_num}: otimizado por {self.agents['optimizer'].display_name}."
                 self.agents["optimizer"].suggestions.append(msg)
                 self.agents["optimizer"].fixes_applied += 1
                 all_improvements.append(msg)
+                stage_notes.append(f"2. Optimizer ({self.agents['optimizer'].display_name}): aplicou otimizações.")
                 code_versions.append({
                     "version": len(code_versions) + 1,
                     "round": round_num,
@@ -788,30 +911,36 @@ class NexusHiveEngine:
                     "content": current_output,
                     "timestamp": time.time(),
                 })
+            else:
+                stage_notes.append(f"2. Optimizer ({self.agents['optimizer'].display_name}): SKIP ou sem alteração.")
 
+            # 3. Quick Fixer (Claude - Pollinations, com fallback para Gemini)
             qfix_sys = (
                 f"Você é {self.agents['quick_fixer'].display_name} ({', '.join(self.agents['quick_fixer'].roles)}) no NEXUS HIVE.\n"
-                "Revise a saída anterior apenas se houver falha concreta; devolva a versão completa.\n"
+                "Analise e corrija problemas rápidos e pontuais preservando melhorias anteriores e blocos <codigo>.\n"
                 "Se não houver nada a alterar, responda apenas SKIP.\n\n"
                 + base_code_rules
             )
-            qfix_usr = (
-                f"AMBIENTE:\n{environment_context}\n\n"
-                f"SOLICITAÇÃO:\n{prompt}\n\n"
-                f"SAÍDA PARA REVISÃO RÁPIDA:\n{current_output}"
+            qfix_usr = self._build_stage_user_prompt(
+                prompt=prompt,
+                environment_context=environment_context,
+                current_output=current_output,
+                stage_notes=stage_notes,
+                stage_header="CÓDIGO E RESPOSTA ATUAIS PARA CORREÇÃO RÁPIDA",
             )
             qfix_out = await self._call_quick_fixer_with_gemini_fallback(
                 qfix_sys,
                 qfix_usr,
                 failures_log,
                 on_progress=on_progress,
-                next_label="Google Gemini",
+                next_label="Flint 1.1",
             )
             if qfix_out:
                 current_output = self._preserve_existing_code_if_needed(current_output, qfix_out)
-                msg = f"Rodada {round_num}: revisado na etapa rápida."
+                msg = f"Rodada {round_num}: corrigido na etapa rápida ({self.agents['quick_fixer'].display_name})."
                 self.agents["quick_fixer"].fixes_applied += 1
                 all_fixed_errors.append(msg)
+                stage_notes.append(f"3. Quick Fixer ({self.agents['quick_fixer'].display_name}): aplicou correções rápidas.")
                 code_versions.append({
                     "version": len(code_versions) + 1,
                     "round": round_num,
@@ -820,23 +949,119 @@ class NexusHiveEngine:
                     "content": current_output,
                     "timestamp": time.time(),
                 })
+            else:
+                stage_notes.append(f"3. Quick Fixer ({self.agents['quick_fixer'].display_name}): SKIP ou sem alteração.")
 
+            # 4. Flint 1.1 (OpenRouter - Revisor técnico)
+            flint_sys = (
+                f"Você é {self.agents['flint'].display_name} ({', '.join(self.agents['flint'].roles)}) no NEXUS HIVE.\n"
+                "Faça uma revisão técnica focada em erros técnicos, problemas de estrutura, incompatibilidades, "
+                "bugs e problemas de integração. Sugira/aplique correções cirúrgicas sem apagar melhorias válidas "
+                "nem substituir o código inteiro sem necessidade.\n"
+                "Se não houver falhas técnicas a corrigir, responda apenas SKIP.\n\n"
+                + base_code_rules
+            )
+            flint_usr = self._build_stage_user_prompt(
+                prompt=prompt,
+                environment_context=environment_context,
+                current_output=current_output,
+                stage_notes=stage_notes,
+                stage_header="CÓDIGO E RESPOSTA ATUAIS PARA REVISÃO TÉCNICA (FLINT 1.1)",
+            )
+            flint_out = await self._call_agent_safe(
+                "flint",
+                flint_sys,
+                flint_usr,
+                "Revisão técnica (estrutura, bugs e integração)",
+                failures_log,
+                on_progress=on_progress,
+                next_label="Muse Ember 1.1",
+                required=False,
+                allow_skip=True,
+            )
+            if flint_out:
+                current_output = self._preserve_existing_code_if_needed(current_output, flint_out)
+                msg = f"Rodada {round_num}: revisão técnica aplicada por {self.agents['flint'].display_name}."
+                self.agents["flint"].findings.append(msg)
+                self.agents["flint"].fixes_applied += 1
+                all_fixed_errors.append(msg)
+                stage_notes.append(f"4. Flint 1.1: revisou aspectos técnicos/integração e atualizou.")
+                code_versions.append({
+                    "version": len(code_versions) + 1,
+                    "round": round_num,
+                    "stage": "flint_reviewed",
+                    "author": self.agents["flint"].display_name,
+                    "content": current_output,
+                    "timestamp": time.time(),
+                })
+            else:
+                stage_notes.append("4. Flint 1.1: SKIP ou sem falhas técnicas pendentes.")
+
+            # 5. Muse Ember 1.1 (OpenRouter - Revisor de implementação)
+            muse_sys = (
+                f"Você é {self.agents['muse'].display_name} ({', '.join(self.agents['muse'].roles)}) no NEXUS HIVE.\n"
+                "Revise a implementação procurando problemas de implementação, código incompleto, funcionalidades "
+                "esquecidas, melhorias de organização e problemas de consistência. Aplique ajustes pontuais "
+                "preservando o que já funciona e sem substituir o código inteiro sem necessidade.\n"
+                "Se estiver consistente e completo, responda apenas SKIP.\n\n"
+                + base_code_rules
+            )
+            muse_usr = self._build_stage_user_prompt(
+                prompt=prompt,
+                environment_context=environment_context,
+                current_output=current_output,
+                stage_notes=stage_notes,
+                stage_header="CÓDIGO E RESPOSTA ATUAIS PARA REVISÃO DE IMPLEMENTAÇÃO (MUSE EMBER 1.1)",
+            )
+            muse_out = await self._call_agent_safe(
+                "muse",
+                muse_sys,
+                muse_usr,
+                "Revisão de implementação e consistência",
+                failures_log,
+                on_progress=on_progress,
+                next_label="Google Gemini",
+                required=False,
+                allow_skip=True,
+            )
+            if muse_out:
+                current_output = self._preserve_existing_code_if_needed(current_output, muse_out)
+                msg = f"Rodada {round_num}: implementação refinada por {self.agents['muse'].display_name}."
+                self.agents["muse"].suggestions.append(msg)
+                self.agents["muse"].fixes_applied += 1
+                all_improvements.append(msg)
+                stage_notes.append("5. Muse Ember 1.1: refinou implementação, organização e consistência.")
+                code_versions.append({
+                    "version": len(code_versions) + 1,
+                    "round": round_num,
+                    "stage": "muse_reviewed",
+                    "author": self.agents["muse"].display_name,
+                    "content": current_output,
+                    "timestamp": time.time(),
+                })
+            else:
+                stage_notes.append("5. Muse Ember 1.1: SKIP ou implementação já consistente.")
+
+            # 6. Analyst (Google Gemini - Análise geral)
             analyst_sys = (
                 f"Você é {self.agents['analyst'].display_name} ({', '.join(self.agents['analyst'].roles)}) no NEXUS HIVE.\n"
-                "Analise a saída atual e aplique melhorias apenas se necessário, devolvendo a versão completa. "
+                "Faça uma análise geral da saída atual e aplique melhorias apenas se necessário, "
+                "preservando todas as melhorias e blocos <codigo> anteriores.\n"
                 "Se não houver melhorias necessárias, responda apenas SKIP.\n\n"
                 + base_code_rules
             )
-            analyst_usr = (
-                f"AMBIENTE:\n{environment_context}\n\n"
-                f"SOLICITAÇÃO:\n{prompt}\n\n"
-                f"SAÍDA CONSTRUÍDA PELA FILA:\n{current_output}"
+            analyst_usr = self._build_stage_user_prompt(
+                prompt=prompt,
+                environment_context=environment_context,
+                current_output=current_output,
+                stage_notes=stage_notes,
+                stage_header="SAÍDA ATUAL PARA ANÁLISE GERAL",
             )
             analyst_out = await self._call_agent_safe(
                 "analyst",
                 analyst_sys,
                 analyst_usr,
-                "Analisando e aprimorando",
+                "Análise geral e aprimoramento",
                 failures_log,
                 on_progress=on_progress,
                 next_label="NVIDIA Nemotron",
@@ -848,6 +1073,7 @@ class NexusHiveEngine:
                 msg = f"Rodada {round_num}: analisado e aprimorado por {self.agents['analyst'].display_name}."
                 self.agents["analyst"].findings.append(msg)
                 all_improvements.append(msg)
+                stage_notes.append(f"6. Analyst ({self.agents['analyst'].display_name}): análise geral concluída.")
                 code_versions.append({
                     "version": len(code_versions) + 1,
                     "round": round_num,
@@ -856,25 +1082,30 @@ class NexusHiveEngine:
                     "content": current_output,
                     "timestamp": time.time(),
                 })
+            else:
+                stage_notes.append(f"6. Analyst ({self.agents['analyst'].display_name}): SKIP ou sem alterações.")
 
+            # 7. Auditor (NVIDIA Nemotron - Auditoria final)
             tech_errors = validate_code_structure(current_output, expects_code, is_studio_lite)
             auditor_sys = (
                 f"Você é {self.agents['auditor'].display_name} ({', '.join(self.agents['auditor'].roles)}) no NEXUS HIVE.\n"
-                "Você é o auditor final: NÃO responda apenas SKIP. Audite a resposta/código no estado atual em relação à solicitação.\n"
+                "Você é o auditor final: NÃO responda apenas SKIP. Audite rigorosamente a resposta/código no estado atual "
+                "em relação à solicitação original, às regras de código e aos erros técnicos reportados.\n"
                 "Responda APENAS com JSON válido: "
                 "{\"approved\": boolean, \"issues_found\": [string], \"resolved_issues\": [string], \"pending_issues\": [string], \"summary\": string}."
             )
-            auditor_usr = (
-                f"AMBIENTE:\n{environment_context}\n\n"
-                f"SOLICITAÇÃO:\n{prompt}\n\n"
-                f"VALIDAÇÃO TÉCNICA:\n{tech_errors if tech_errors else 'Sem erros estruturais.'}\n\n"
-                f"RESPOSTA CANDIDATA (ESTADO ATUAL):\n{current_output}"
+            auditor_usr = self._build_stage_user_prompt(
+                prompt=prompt,
+                environment_context=environment_context,
+                current_output=current_output,
+                stage_notes=stage_notes + [f"VALIDAÇÃO TÉCNICA: {tech_errors if tech_errors else 'Sem erros estruturais.'}"],
+                stage_header="RESPOSTA CANDIDATA FINAL PARA AUDITORIA",
             )
             audit_raw = await self._call_agent_safe(
                 "auditor",
                 auditor_sys,
                 auditor_usr,
-                "Auditando resultado final",
+                "Auditoria final",
                 failures_log,
                 on_progress=on_progress,
                 next_label="Finalização",
@@ -884,9 +1115,11 @@ class NexusHiveEngine:
 
             audit_rec = self._parse_audit(audit_raw, tech_errors, failures_log)
             audit_rec.round = round_num
-            approved = bool(current_output.strip()) and (
-                audit_rec.approved or len(tech_errors) == 0 or _has_code_block(current_output)
-            )
+            approved = bool(current_output.strip()) and audit_rec.approved
+            if not approved and audit_rec.issues_found:
+                self.agents["auditor"].errors_found += len(audit_rec.issues_found)
+                self.agents["auditor"].findings.extend(audit_rec.issues_found[:5])
+
             audit_records.append({
                 "round": audit_rec.round,
                 "technical_valid": audit_rec.technical_valid,
@@ -895,6 +1128,13 @@ class NexusHiveEngine:
                 "resolved_issues": audit_rec.resolved_issues,
                 "pending_issues": audit_rec.pending_issues,
                 "summary": audit_rec.summary,
+            })
+            rounds_history.append({
+                "round": round_num,
+                "approved": approved,
+                "technical_valid": audit_rec.technical_valid,
+                "summary": audit_rec.summary,
+                "stage_notes": list(stage_notes),
             })
 
         return self._build_payload(
@@ -961,6 +1201,8 @@ class NexusHiveEngine:
             "summary": "Nenhuma auditoria executada.",
         }
 
+        ordered_activity = [agents_panel[k] for k in AGENT_SEQUENCE if k in agents_panel]
+
         return {
             "execution_id": execution_id,
             "session_id": self.session_id,
@@ -974,7 +1216,8 @@ class NexusHiveEngine:
                 "execution_id": execution_id,
                 "session_id": self.session_id,
                 "ephemeral": True,
-                "activity": [agents_panel[k] for k in ("coder", "optimizer", "quick_fixer", "analyst", "auditor")],
+                "agents_count": len(ordered_activity),
+                "activity": ordered_activity,
                 "analysis": {
                     "by_agent": {k: list(v["findings"]) + list(v["suggestions"]) for k, v in agents_panel.items()},
                     "total_errors_found": sum(v["errors_found"] for v in agents_panel.values()),
