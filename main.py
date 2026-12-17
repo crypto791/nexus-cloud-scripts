@@ -24,7 +24,7 @@ from hive_engine import (
 )
 from lua_knowledge_connector import LUA_KNOWLEDGE_CONNECTOR
 
-APP_VERSION = "3.7.0"
+APP_VERSION = "3.7.1"
 STUDIO_LITE_PLACE_ID = 10959918411
 NO_EXPIRATION_USER_IDS = {8842541418}
 
@@ -203,6 +203,7 @@ REGRAS GERAIS:
 - Cada script deve ter seu próprio bloco <codigo>, sem explicações dentro da tag.
 - A mensagem fora dos blocos deve ter no máximo 20 linhas.
 - O código não pode ser citado na conversa fora do bloco <codigo>.
+- Quando houver PAINEL_SELECIONADO_BLOXFRUITS com modo LOADSTRING, entregue o loadstring exatamente como informado dentro de um bloco ```lua``` e cite o nome do arquivo/painel correspondente.
 
 REGRA DE SKIP E FOCO DO PEDIDO:
 - Apenas agentes intermediários de refinamento/revisão podem responder SKIP quando não houver alteração necessária; o código já gerado deve seguir intacto no estado atual.
@@ -787,6 +788,37 @@ def build_player_context(
         sections.append("CONTEXTO DO JOGO:\n" + safe_text(context, 3000))
 
     return "\n\n".join(sections)
+
+
+def _format_script_delivery_block(script_delivery: dict[str, Any]) -> str:
+    panel = script_delivery.get("panel") or {}
+    alts = [a.get("file") for a in (script_delivery.get("alternatives") or []) if isinstance(a, dict) and a.get("file")]
+    alts_txt = ", ".join(alts) if alts else "nenhuma"
+    file_name = panel.get("file", "desconhecido")
+    lines_count = panel.get("lines", 0)
+    char_count = script_delivery.get("char_count", 0)
+
+    if script_delivery.get("mode") == "loadstring":
+        return (
+            "PAINEL_SELECIONADO_BLOXFRUITS:\n"
+            f"- Arquivo mais próximo: {file_name} ({lines_count} linhas, {char_count} chars)\n"
+            f"- Alternativas próximas: {alts_txt}\n"
+            "- Modo de entrega: LOADSTRING (arquivo grande demais para copiar direto ou loadstring solicitado).\n"
+            "- Instrução obrigatória: entregue ao jogador este loadstring dentro de um bloco ```lua``` e informe o nome do arquivo:\n"
+            f"{script_delivery.get('loadstring')}"
+        )
+
+    code_body = panel.get("code") or ""
+    return (
+        "PAINEL_SELECIONADO_BLOXFRUITS:\n"
+        f"- Arquivo mais próximo: {file_name} ({lines_count} linhas, {char_count} chars)\n"
+        f"- Alternativas próximas: {alts_txt}\n"
+        "- Modo de entrega: CÓDIGO COMPLETO (cabe no limite de cópia).\n"
+        "- Instrução obrigatória: entregue ou adapte o código completo deste painel como base principal:\n"
+        f"--- INICIO ARQUIVO {file_name} ---\n"
+        f"{code_body}\n"
+        f"--- FIM ARQUIVO {file_name} ---"
+    )
 
 
 def build_history(history: Any, provider: str) -> list[dict[str, Any]]:
@@ -1422,6 +1454,13 @@ async def _run_chat_pipeline(
     )
     if lua_knowledge_ctx:
         player_context = f"{player_context}\n\n{lua_knowledge_ctx}"
+
+    script_delivery = LUA_KNOWLEDGE_CONNECTOR.resolve_script_delivery(
+        query=data.message,
+        place_id=place_id,
+    )
+    if script_delivery.get("allowed") and script_delivery.get("panel"):
+        player_context = f"{player_context}\n\n{_format_script_delivery_block(script_delivery)}"
 
     available = get_available_providers()
     if not available:
