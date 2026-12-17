@@ -10,7 +10,7 @@ from typing import Any, Optional
 # ==============================================================================
 # CONFIGURAÇÕES PRINCIPAIS (EDITE AQUI FACILMENTE)
 # ==============================================================================
-LUA_ALLOWED_PLACE_IDS = "2753915549"  # Ex.: "2753915549" ou "2753915549,4442272183" (vazio = desativado até configurar)
+LUA_ALLOWED_PLACE_IDS = "2753915549, 4442272183, 7449423635"  # Ex.: "2753915549" ou "2753915549,4442272183" (vazio = desativado até configurar)
 LUA_KNOWLEDGE_ROOT = ""     # Deixe vazio para usar automaticamente ./Bloxfruits/src ao lado do arquivo
 # ==============================================================================
 
