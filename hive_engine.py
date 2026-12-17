@@ -28,7 +28,7 @@ def _is_skip_text(text: Optional[str]) -> bool:
     cleaned = text.strip().strip("`").strip()
     return bool(
         re.match(
-            r"^\[?\s*(SKIP|NO_CHANGE|SEM_ALTERACAO|SEM_ALTERAÇÃO|NADA_A_ALTERAR)\s*\]?$",
+            r"^\[?\s*(SKIP\vert{}NO_CHANGE\vert{}SEM_ALTERACAO\vert{}SEM_ALTERAÇÃO\vert{}NADA_A_ALTERAR)\s*\]?$",
             cleaned,
             re.I,
         )
@@ -102,7 +102,7 @@ class HiveTaskDetector:
 
     HIVE_TRIGGER_PATTERNS = [
         re.compile(
-            r"\b(c[oó]digo|script|localscript|modulescript|sistema|minigame|jogo|ui|gui|menu|bot[aõ]o|comando|remote|event|datastore|tween|hitbox|invent[aá]rio|loja|shop|admin|mod)\b",
+            r"\b(c[oó]digo|script|localscript|modulescript|sistema|minigame|jogo|ui|gui|menu|painel|bot[aõ]o|comando|remote|event|datastore|tween|hitbox|invent[aá]rio|loja|shop|admin|mod|farm|lvl|level|upar|loadstring)\b",
             re.I,
         ),
         re.compile(
@@ -747,7 +747,6 @@ class NexusHiveEngine:
             or re.search(r"\b(c[oó]digo|script|localscript|modulescript|infjump|jump)\b", prompt, re.I)
         )
 
-        # 1. Criador inicial (primeiro agente da fila selecionada)
         coder_sys = (
             f"Você é {first_spec.display_name} ({', '.join(first_spec.roles)}) no NEXUS HIVE.\n"
             "Você é o criador inicial desta fila: NÃO responda apenas SKIP. Sempre gere a implementação/resposta inicial completa.\n"
