@@ -1,6 +1,5 @@
 import asyncio
 import hashlib
-import json
 import os
 import re
 import time
@@ -19,6 +18,20 @@ def _default_bloxfruits_src_dir() -> Path:
         return Path(env_dir)
     base_dir = Path(__file__).resolve().parent
     return base_dir / "Bloxfruits" / "src"
+
+
+def _parse_allowed_place_ids() -> set[int]:
+    raw = (os.getenv("LUA_ALLOWED_PLACE_IDS") or os.getenv("LUA_PLACE_ID") or "").strip()
+    ids: set[int] = set()
+    if not raw:
+        return ids
+    for part in raw.split(","):
+        cleaned = part.strip()
+        if cleaned.isdigit():
+            val = int(cleaned)
+            if val > 0:
+                ids.add(val)
+    return ids
 
 
 @dataclass
@@ -40,6 +53,7 @@ class BloxfruitsLuaKnowledgeConnector:
     """
     Conector de conhecimento automático somente-leitura para Bloxfruits/src.
     - Nunca escreve, cria ou modifica arquivos .lua.
+    - Ativa somente quando place_id estiver em LUA_ALLOWED_PLACE_IDS.
     - Atualiza incrementalmente apenas arquivos adicionados, alterados ou removidos.
     - Recupera apenas os trechos mais relevantes para controlar tokens.
     """
@@ -69,7 +83,7 @@ class BloxfruitsLuaKnowledgeConnector:
         "ele", "ela", "eles", "elas", "isso", "esse", "essa", "aqui", "ali",
         "tem", "ter", "fazer", "faz", "funciona", "funcionamento", "codigo",
         "código", "script", "modulo", "módulo", "arquivo", "arquivos", "projeto",
-        "sobre", "qual", "saber", "explica", "explicar", "mostra", "mostrar",
+        "sobre", "saber", "explica", "explicar", "mostra", "mostrar",
         "the", "and", "for", "with", "from", "this", "that", "how", "what",
     }
 
@@ -86,12 +100,16 @@ class BloxfruitsLuaKnowledgeConnector:
     def __init__(
         self,
         src_dir: Optional[Path] = None,
+        allowed_place_ids: Optional[set[int]] = None,
         refresh_cooldown_seconds: float = 1.5,
         max_chunks: int = 4,
         max_chunk_chars: int = 1000,
         max_total_chars: int = 3400,
     ):
         self.src_dir: Path = Path(src_dir) if src_dir else _default_bloxfruits_src_dir()
+        self.allowed_place_ids: set[int] = (
+            set(allowed_place_ids) if allowed_place_ids is not None else _parse_allowed_place_ids()
+        )
         self.refresh_cooldown_seconds = max(0.2, float(refresh_cooldown_seconds))
         self.max_chunks = max(1, int(max_chunks))
         self.max_chunk_chars = max(300, int(max_chunk_chars))
@@ -280,11 +298,17 @@ class BloxfruitsLuaKnowledgeConnector:
         self,
         query: str,
         history: Optional[list[Any]] = None,
+        place_id: Optional[int] = None,
     ) -> str:
         """
-        Retorna contexto enxuto com os trechos e metadados mais relevantes de Bloxfruits/src,
-        ou string vazia quando não há relação com o projeto ou não há base disponível.
+        Retorna contexto enxuto com os trechos e metadados mais relevantes de Bloxfruits/src
+        somente quando place_id estiver permitido e a pergunta fizer sentido para o projeto.
         """
+        if not self.allowed_place_ids:
+            return ""
+        if place_id is None or int(place_id) not in self.allowed_place_ids:
+            return ""
+
         try:
             self.sync_index(force=False)
         except Exception:
@@ -307,7 +331,6 @@ class BloxfruitsLuaKnowledgeConnector:
         query_token_set = set(query_tokens)
         q_lower = (query or "").lower()
 
-        # Pontua arquivos para priorizar relações e módulos relevantes
         file_scores: dict[str, float] = {}
         for rel_path, rec in self._files.items():
             f_score = 0.0
@@ -332,7 +355,6 @@ class BloxfruitsLuaKnowledgeConnector:
 
             file_scores[rel_path] = f_score
 
-        # Bônus de dependência: arquivos referenciados por arquivos bem pontuados
         high_files = {p for p, s in file_scores.items() if s >= 4.0}
         for p in high_files:
             rec = self._files[p]
@@ -376,7 +398,7 @@ class BloxfruitsLuaKnowledgeConnector:
             if rec.remotes_signals:
                 meta_bits.append("sinais=" + ", ".join(rec.remotes_signals[:4]))
 
-            meta_line = f"-- [{ ' | '.join(meta_bits) }]" if meta_bits else ""
+            meta_line = f"-- [{' | '.join(meta_bits)}]" if meta_bits else ""
             header = f"--- {ch['file']} (L{ch['start_line']}-L{ch['end_line']}) ---"
             block = "\n".join(part for part in (header, meta_line, ch["text"]) if part)
 
@@ -402,6 +424,8 @@ class BloxfruitsLuaKnowledgeConnector:
             "source_root": str(self.src_dir),
             "exists": self.src_dir.exists() and self.src_dir.is_dir(),
             "read_only": True,
+            "place_id_gated": True,
+            "allowed_place_ids": sorted(self.allowed_place_ids),
             "indexed_files": len(self._files),
             "files": sorted(self._files.keys()),
         }
