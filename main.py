@@ -22,6 +22,7 @@ from hive_engine import (
     HiveTaskDetector,
     NexusHiveEngine,
 )
+from lua_knowledge_connector import LUA_KNOWLEDGE_CONNECTOR
 
 APP_VERSION = "3.7.0"
 STUDIO_LITE_PLACE_ID = 10959918411
@@ -1413,6 +1414,14 @@ async def _run_chat_pipeline(
         usage_info=usage,
         session_id=sess.session_id,
     )
+
+    lua_knowledge_ctx = LUA_KNOWLEDGE_CONNECTOR.retrieve_context(
+        data.message,
+        history=effective_history,
+        place_id=place_id,
+    )
+    if lua_knowledge_ctx:
+        player_context = f"{player_context}\n\n{lua_knowledge_ctx}"
 
     available = get_available_providers()
     if not available:
