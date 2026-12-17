@@ -7,11 +7,19 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
 
+# ==============================================================================
+# CONFIGURAÇÕES PRINCIPAIS (EDITE AQUI FACILMENTE)
+# ==============================================================================
+LUA_ALLOWED_PLACE_IDS = ""  # Ex.: "2753915549" ou "2753915549,4442272183" (vazio = desativado até configurar)
+LUA_KNOWLEDGE_ROOT = ""     # Deixe vazio para usar automaticamente ./Bloxfruits/src ao lado do arquivo
+# ==============================================================================
+
 
 def _default_bloxfruits_src_dir() -> Path:
     env_dir = (
         os.getenv("LUA_KNOWLEDGE_ROOT")
         or os.getenv("LUA_BLOXFRUITS_SRC_DIR")
+        or LUA_KNOWLEDGE_ROOT
         or ""
     ).strip()
     if env_dir:
@@ -21,7 +29,12 @@ def _default_bloxfruits_src_dir() -> Path:
 
 
 def _parse_allowed_place_ids() -> set[int]:
-    raw = (os.getenv("LUA_ALLOWED_PLACE_IDS") or os.getenv("LUA_PLACE_ID") or "").strip()
+    raw = (
+        os.getenv("LUA_ALLOWED_PLACE_IDS")
+        or os.getenv("LUA_PLACE_ID")
+        or LUA_ALLOWED_PLACE_IDS
+        or ""
+    ).strip()
     ids: set[int] = set()
     if not raw:
         return ids
@@ -32,6 +45,19 @@ def _parse_allowed_place_ids() -> set[int]:
             if val > 0:
                 ids.add(val)
     return ids
+
+
+def _normalize_place_id(place_id: Any) -> Optional[int]:
+    if place_id is None or isinstance(place_id, bool):
+        return None
+    if isinstance(place_id, int):
+        return place_id if place_id > 0 else None
+    if isinstance(place_id, str):
+        cleaned = place_id.strip()
+        if cleaned.isdigit():
+            val = int(cleaned)
+            return val if val > 0 else None
+    return None
 
 
 @dataclass
@@ -294,30 +320,8 @@ class BloxfruitsLuaKnowledgeConnector:
 
         return False
 
-    def retrieve_context(
-        self,
-        query: str,
-        history: Optional[list[Any]] = None,
-        place_id: Optional[int] = None,
-    ) -> str:
-        """
-        Retorna contexto enxuto com os trechos e metadados mais relevantes de Bloxfruits/src
-        somente quando place_id estiver permitido e a pergunta fizer sentido para o projeto.
-        """
-        if not self.allowed_place_ids:
-            return ""
-        if place_id is None or int(place_id) not in self.allowed_place_ids:
-            return ""
-
-        try:
-            self.sync_index(force=False)
-        except Exception:
-            return ""
-
-        if not self._files:
-            return ""
-
-        if not self._is_relevant_query(query, history=history):
+    def _build_context_from_index(self, query: str, history: Optional[list[Any]] = None) -> str:
+        if not self._files or not self._is_relevant_query(query, history=history):
             return ""
 
         query_tokens = [
@@ -418,6 +422,41 @@ class BloxfruitsLuaKnowledgeConnector:
             f"trechos de {', '.join(used_files[:4])}):"
         )
         return header_summary + "\n" + "\n\n".join(selected_blocks)
+
+    def retrieve_context(
+        self,
+        query: str,
+        history: Optional[list[Any]] = None,
+        place_id: Optional[int] = None,
+    ) -> str:
+        """Versão síncrona: retorna contexto apenas quando place_id estiver em LUA_ALLOWED_PLACE_IDS."""
+        norm_place = _normalize_place_id(place_id)
+        if not self.allowed_place_ids or norm_place is None or norm_place not in self.allowed_place_ids:
+            return ""
+
+        try:
+            self.sync_index(force=False)
+            return self._build_context_from_index(query, history=history)
+        except Exception:
+            return ""
+
+    async def retrieve_context_async(
+        self,
+        query: str,
+        history: Optional[list[Any]] = None,
+        place_id: Optional[int] = None,
+    ) -> str:
+        """Versão assíncrona com lock para evitar leituras concorrentes no disco."""
+        norm_place = _normalize_place_id(place_id)
+        if not self.allowed_place_ids or norm_place is None or norm_place not in self.allowed_place_ids:
+            return ""
+
+        try:
+            async with self._io_lock:
+                await asyncio.to_thread(self.sync_index, False)
+                return self._build_context_from_index(query, history=history)
+        except Exception:
+            return ""
 
     def get_status(self) -> dict[str, Any]:
         return {
