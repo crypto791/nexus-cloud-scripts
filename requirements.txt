@@ -2,3 +2,5 @@ fastapi
 uvicorn
 httpx
 pydantic
+sqlalchemy[asyncio]
+asyncpg
