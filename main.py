@@ -23,7 +23,11 @@ from hive_engine import (
     NexusHiveEngine,
 )
 from lua_knowledge_connector import LUA_KNOWLEDGE_CONNECTOR
-from db_persistence import NEXUS_DB_STORE
+from db_persistence import (
+    MAX_CHATS_CREATED_PER_HOUR,
+    MAX_CHATS_PER_USER_48H,
+    NEXUS_DB_STORE,
+)
 
 APP_VERSION = "3.7.0"
 STUDIO_LITE_PLACE_ID = 10959918411
@@ -37,6 +41,9 @@ MAX_CONCURRENT_PER_USER = int(os.getenv("MAX_CONCURRENT_PER_USER", "2"))
 MAX_GLOBAL_CONCURRENCY = int(os.getenv("MAX_GLOBAL_CONCURRENCY", "48"))
 MAX_STORED_HISTORY_PER_SESSION = int(os.getenv("MAX_STORED_HISTORY_PER_SESSION", "40"))
 MAX_STORED_RESULTS_PER_SESSION = int(os.getenv("MAX_STORED_RESULTS_PER_SESSION", "10"))
+CHAT_CREATE_COOLDOWN_SECONDS = int(os.getenv("CHAT_CREATE_COOLDOWN_SECONDS", "15"))
+_LAST_CHAT_CREATE_MONO: dict[int, float] = {}
+
 SESSION_SIGNING_SECRET = (
     os.getenv("SESSION_SIGNING_SECRET", "").strip()
     or hashlib.sha256(f"nexus_session_salt:{APP_VERSION}:{os.getenv('RENDER_SERVICE_ID', 'local')}".encode()).hexdigest()
@@ -906,6 +913,9 @@ async def health():
         "active_sessions": await SESSION_REGISTRY.active_count(),
         "db_connected": NEXUS_DB_STORE.is_available,
         "chat_retention_hours": 48,
+        "max_chats_per_user_48h": MAX_CHATS_PER_USER_48H,
+        "max_chats_created_per_hour": MAX_CHATS_CREATED_PER_HOUR,
+        "chat_create_cooldown_seconds": CHAT_CREATE_COOLDOWN_SECONDS,
     }
 
 
@@ -916,6 +926,7 @@ async def recent_chats_48h(user_id: int):
     chats = await NEXUS_DB_STORE.list_recent_chats_48h(user_id=user_id)
     return {
         "success": True,
+        "user_id": user_id,
         "retention_hours": 48,
         "chats": chats,
     }
@@ -945,6 +956,33 @@ async def save_preferences(req: PreferencesRequest):
 @app.post("/api/session/create")
 async def session_create(req: SessionHeartbeatRequest):
     uid = extract_user_id(req.player, req.context, req.user_id)
+
+    if uid is not None and not has_no_expiration(uid):
+        now_mono = time.monotonic()
+        last_mono = _LAST_CHAT_CREATE_MONO.get(uid, 0.0)
+        if (now_mono - last_mono) < CHAT_CREATE_COOLDOWN_SECONDS:
+            wait_s = max(1, int(CHAT_CREATE_COOLDOWN_SECONDS - (now_mono - last_mono)))
+            raise HTTPException(
+                status_code=429,
+                detail=f"Aguarde {wait_s}s antes de criar outro chat.",
+            )
+
+        active_48h = await NEXUS_DB_STORE.count_user_chats_48h(uid)
+        if active_48h >= MAX_CHATS_PER_USER_48H:
+            raise HTTPException(
+                status_code=429,
+                detail=f"Limite de {MAX_CHATS_PER_USER_48H} chats ativos nas últimas 48h atingido.",
+            )
+
+        created_1h = await NEXUS_DB_STORE.count_user_chats_created_last_hour(uid)
+        if created_1h >= MAX_CHATS_CREATED_PER_HOUR:
+            raise HTTPException(
+                status_code=429,
+                detail="Limite de criação de chats por hora atingido.",
+            )
+
+        _LAST_CHAT_CREATE_MONO[uid] = now_mono
+
     sess = await SESSION_REGISTRY.create_session(
         uid=uid,
         is_active=bool(req.is_active if req.is_active is not None else True),
@@ -965,6 +1003,11 @@ async def session_inspect(
     x_session_token: Optional[str] = Header(default=None),
     user_id: Optional[int] = None,
 ):
+    if user_id is not None:
+        owned = await NEXUS_DB_STORE.get_owned_session_48h(session_id, user_id)
+        if owned is None:
+            raise HTTPException(status_code=403, detail="Chat não encontrado ou pertence a outro usuário.")
+
     try:
         sess = await SESSION_REGISTRY.get_session_strict(
             session_id=session_id,
