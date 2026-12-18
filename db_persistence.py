@@ -2,6 +2,7 @@ import asyncio
 import hashlib
 import json
 import os
+import ssl
 import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
@@ -39,6 +40,26 @@ def _expiry_48h() -> datetime:
     return _utcnow() + timedelta(hours=max(1, CHAT_RETENTION_HOURS))
 
 
+def _build_ssl_context(sslmode: str) -> ssl.SSLContext:
+    ca_cert = (os.getenv("DATABASE_CA_CERT") or "").strip()
+    ca_path = (os.getenv("DATABASE_CA_PATH") or "").strip()
+
+    if sslmode in ("verify-ca", "verify-full"):
+        ctx = ssl.create_default_context()
+        if ca_path and os.path.isfile(ca_path):
+            ctx.load_verify_locations(cafile=ca_path)
+        elif ca_cert:
+            ctx.load_verify_locations(cadata=ca_cert)
+        if sslmode == "verify-ca":
+            ctx.check_hostname = False
+        return ctx
+
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    return ctx
+
+
 def _normalize_async_database_url(raw_url: str) -> tuple[str, dict[str, Any]]:
     cleaned = (raw_url or "").strip()
     if not cleaned:
@@ -59,7 +80,7 @@ def _normalize_async_database_url(raw_url: str) -> tuple[str, dict[str, Any]]:
 
     connect_args: dict[str, Any] = {}
     if sslmode in ("require", "verify-ca", "verify-full", "prefer", "allow"):
-        connect_args["ssl"] = True
+        connect_args["ssl"] = _build_ssl_context(sslmode)
     return final_url, connect_args
 
 
@@ -195,6 +216,13 @@ class NexusPostgresStore:
                 except Exception as exc:
                     self._available = False
                     self._last_error = f"{type(exc).__name__}: {str(exc)[:220]}"
+                    if self._engine is not None:
+                        try:
+                            await self._engine.dispose()
+                        except Exception:
+                            pass
+                        self._engine = None
+                        self._session_factory = None
                     if attempt < DB_CONNECT_RETRIES:
                         await asyncio.sleep(0.8 * attempt)
 
