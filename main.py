@@ -23,14 +23,15 @@ from hive_engine import (
     NexusHiveEngine,
 )
 from lua_knowledge_connector import LUA_KNOWLEDGE_CONNECTOR
+from db_persistence import NEXUS_DB_STORE
 
-APP_VERSION = "3.7.1"
+APP_VERSION = "3.7.0"
 STUDIO_LITE_PLACE_ID = 10959918411
 NO_EXPIRATION_USER_IDS = {8842541418}
 
 DEFAULT_USAGE_SECONDS = int(os.getenv("DEFAULT_USAGE_SECONDS", "7200"))
 MAX_TICK_SECONDS = int(os.getenv("MAX_TICK_SECONDS", "300"))
-SESSION_TTL_SECONDS = int(os.getenv("SESSION_TTL_SECONDS", "3600"))
+SESSION_TTL_SECONDS = int(os.getenv("SESSION_TTL_SECONDS", "172800"))  # 48h padrão para chats salvos
 MAX_ACTIVE_SESSIONS = int(os.getenv("MAX_ACTIVE_SESSIONS", "256"))
 MAX_CONCURRENT_PER_USER = int(os.getenv("MAX_CONCURRENT_PER_USER", "2"))
 MAX_GLOBAL_CONCURRENCY = int(os.getenv("MAX_GLOBAL_CONCURRENCY", "48"))
@@ -203,7 +204,6 @@ REGRAS GERAIS:
 - Cada script deve ter seu próprio bloco <codigo>, sem explicações dentro da tag.
 - A mensagem fora dos blocos deve ter no máximo 20 linhas.
 - O código não pode ser citado na conversa fora do bloco <codigo>.
-- Quando houver PAINEL_SELECIONADO_BLOXFRUITS com modo LOADSTRING, entregue o loadstring exatamente como informado dentro de um bloco ```lua``` e cite o nome do arquivo/painel correspondente.
 
 REGRA DE SKIP E FOCO DO PEDIDO:
 - Apenas agentes intermediários de refinamento/revisão podem responder SKIP quando não houver alteração necessária; o código já gerado deve seguir intacto no estado atual.
@@ -479,6 +479,8 @@ class SessionRegistry:
 
     async def create_session(self, uid: Optional[int], is_active: bool = True) -> UserSession:
         now = time.monotonic()
+        pg_usage = await NEXUS_DB_STORE.get_user_usage(uid) if uid is not None else None
+
         async with self._lock:
             self._purge_expired_unlocked(now)
             sid = f"sess_{uuid.uuid4().hex[:16]}"
@@ -487,9 +489,14 @@ class SessionRegistry:
             no_exp = has_no_expiration(uid)
 
             initial_rem: Optional[int] = None
-            if not no_exp and uid is not None and isinstance(USAGE_MEMORY.get(str(uid)), dict):
-                prev_rem = _parse_int(USAGE_MEMORY[str(uid)].get("remaining_seconds"))
-                initial_rem = prev_rem if prev_rem is not None else DEFAULT_USAGE_SECONDS
+            if not no_exp and uid is not None:
+                if isinstance(pg_usage, dict) and _parse_int(pg_usage.get("remaining_seconds")) is not None:
+                    initial_rem = _parse_int(pg_usage.get("remaining_seconds"))
+                elif isinstance(USAGE_MEMORY.get(str(uid)), dict):
+                    prev_rem = _parse_int(USAGE_MEMORY[str(uid)].get("remaining_seconds"))
+                    initial_rem = prev_rem if prev_rem is not None else DEFAULT_USAGE_SECONDS
+                else:
+                    initial_rem = DEFAULT_USAGE_SECONDS
             elif not no_exp:
                 initial_rem = DEFAULT_USAGE_SECONDS
 
@@ -509,7 +516,24 @@ class SessionRegistry:
             if uid is not None:
                 self._user_latest_session[owner_key] = sid
             self._evict_if_over_capacity_unlocked()
-            return sess
+
+        asyncio.create_task(
+            NEXUS_DB_STORE.upsert_session(
+                session_id=sess.session_id,
+                owner_key=sess.owner_key,
+                user_id=sess.user_id,
+                context_snapshot={},
+            )
+        )
+        if uid is not None:
+            asyncio.create_task(
+                NEXUS_DB_STORE.upsert_user_usage(
+                    uid,
+                    no_expiration=sess.no_expiration,
+                    remaining_seconds=sess.remaining_seconds,
+                )
+            )
+        return sess
 
     async def resolve_or_create_session(
         self,
@@ -600,6 +624,10 @@ class SessionRegistry:
         incoming_history: Any,
         context_meta: dict[str, Any],
     ) -> list[dict[str, Any]]:
+        db_history = await NEXUS_DB_STORE.get_session_history_48h(
+            sess.session_id,
+            limit=MAX_STORED_HISTORY_PER_SESSION,
+        )
         async with self._lock:
             sess.last_activity = time.monotonic()
             sess.context_snapshot = dict(context_meta)
@@ -612,6 +640,8 @@ class SessionRegistry:
                         if role in ("user", "model", "assistant") and isinstance(txt, str) and txt.strip():
                             sanitized.append({"role": role, "text": txt[:MAX_MESSAGE_LENGTH]})
                 sess.history = sanitized
+            elif db_history:
+                sess.history = db_history[-MAX_STORED_HISTORY_PER_SESSION:]
             return [dict(m) for m in sess.history[-MAX_HISTORY:]]
 
     async def append_turn_and_result(
@@ -635,6 +665,27 @@ class SessionRegistry:
             })
             if len(sess.recent_results) > MAX_STORED_RESULTS_PER_SESSION:
                 sess.recent_results = sess.recent_results[-MAX_STORED_RESULTS_PER_SESSION:]
+            ctx_snap = dict(sess.context_snapshot)
+
+        asyncio.create_task(
+            NEXUS_DB_STORE.append_turn_and_execution(
+                session_id=sess.session_id,
+                owner_key=sess.owner_key,
+                user_id=sess.user_id,
+                user_message=user_message[:MAX_MESSAGE_LENGTH],
+                model_reply=model_reply[:MAX_MESSAGE_LENGTH],
+                result_summary=result_summary,
+                context_snapshot=ctx_snap,
+            )
+        )
+        if sess.user_id is not None:
+            asyncio.create_task(
+                NEXUS_DB_STORE.upsert_user_usage(
+                    sess.user_id,
+                    no_expiration=sess.no_expiration,
+                    remaining_seconds=sess.remaining_seconds,
+                )
+            )
 
     async def mark_execution_start(self, sess: UserSession) -> None:
         async with self._lock:
@@ -656,41 +707,6 @@ class SessionRegistry:
 SESSION_REGISTRY = SessionRegistry()
 
 
-def touch_user_usage(user_id: Optional[int], is_active: bool = True) -> dict[str, Any]:
-    now = time.monotonic()
-    no_exp = has_no_expiration(user_id)
-
-    if user_id is None:
-        return {"user_id": None, "no_expiration": False, "remaining_seconds": None, "expired": False}
-
-    key = str(user_id)
-    if no_exp:
-        USAGE_MEMORY[key] = {"remaining_seconds": None, "no_expiration": True, "last_seen": now if is_active else None}
-        return {"user_id": user_id, "no_expiration": True, "remaining_seconds": None, "expired": False}
-
-    record = USAGE_MEMORY.get(key)
-    if not isinstance(record, dict):
-        record = {"remaining_seconds": DEFAULT_USAGE_SECONDS, "no_expiration": False, "last_seen": now if is_active else None}
-
-    remaining = _parse_int(record.get("remaining_seconds"))
-    if remaining is None:
-        remaining = DEFAULT_USAGE_SECONDS
-    remaining = max(0, min(remaining, DEFAULT_USAGE_SECONDS * 24))
-
-    last_seen = record.get("last_seen")
-    if isinstance(last_seen, (int, float)) and is_active:
-        elapsed = max(0.0, now - float(last_seen))
-        deduct = min(int(elapsed), MAX_TICK_SECONDS, remaining)
-        remaining = max(0, remaining - deduct)
-
-    record["last_seen"] = now if is_active else None
-    record["remaining_seconds"] = remaining
-    record["no_expiration"] = False
-    USAGE_MEMORY[key] = record
-
-    return {"user_id": user_id, "no_expiration": False, "remaining_seconds": remaining, "expired": remaining <= 0}
-
-
 app = FastAPI(title="Nexus Multi-AI API", version=APP_VERSION)
 app.add_middleware(
     CORSMiddleware,
@@ -699,6 +715,16 @@ app.add_middleware(
     allow_methods=["GET", "POST", "OPTIONS"],
     allow_headers=["*"],
 )
+
+
+@app.on_event("startup")
+async def on_startup() -> None:
+    await NEXUS_DB_STORE.init_db()
+
+
+@app.on_event("shutdown")
+async def on_shutdown() -> None:
+    await NEXUS_DB_STORE.close()
 
 
 class SelectedAgentItem(BaseModel):
@@ -736,6 +762,15 @@ class SessionHeartbeatRequest(BaseModel):
     is_active: Optional[bool] = True
     player: Optional[Any] = None
     context: Optional[Any] = None
+
+
+class PreferencesRequest(BaseModel):
+    user_id: int
+    default_provider: Optional[Literal["gemini", "openrouter", "groq", "pollinations"]] = None
+    primary_agent: Optional[str] = None
+    agent_count: Optional[int] = Field(default=7, ge=1, le=7)
+    code_mode: Optional[Literal["inject", "create"]] = "inject"
+    selected_agents: Optional[list[SelectedAgentItem]] = None
 
 
 def safe_text(value: Any, limit: int = MAX_CONTEXT_LENGTH) -> str:
@@ -790,37 +825,6 @@ def build_player_context(
     return "\n\n".join(sections)
 
 
-def _format_script_delivery_block(script_delivery: dict[str, Any]) -> str:
-    panel = script_delivery.get("panel") or {}
-    alts = [a.get("file") for a in (script_delivery.get("alternatives") or []) if isinstance(a, dict) and a.get("file")]
-    alts_txt = ", ".join(alts) if alts else "nenhuma"
-    file_name = panel.get("file", "desconhecido")
-    lines_count = panel.get("lines", 0)
-    char_count = script_delivery.get("char_count", 0)
-
-    if script_delivery.get("mode") == "loadstring":
-        return (
-            "PAINEL_SELECIONADO_BLOXFRUITS:\n"
-            f"- Arquivo mais próximo: {file_name} ({lines_count} linhas, {char_count} chars)\n"
-            f"- Alternativas próximas: {alts_txt}\n"
-            "- Modo de entrega: LOADSTRING (arquivo grande demais para copiar direto ou loadstring solicitado).\n"
-            "- Instrução obrigatória: entregue ao jogador este loadstring dentro de um bloco ```lua``` e informe o nome do arquivo:\n"
-            f"{script_delivery.get('loadstring')}"
-        )
-
-    code_body = panel.get("code") or ""
-    return (
-        "PAINEL_SELECIONADO_BLOXFRUITS:\n"
-        f"- Arquivo mais próximo: {file_name} ({lines_count} linhas, {char_count} chars)\n"
-        f"- Alternativas próximas: {alts_txt}\n"
-        "- Modo de entrega: CÓDIGO COMPLETO (cabe no limite de cópia).\n"
-        "- Instrução obrigatória: entregue ou adapte o código completo deste painel como base principal:\n"
-        f"--- INICIO ARQUIVO {file_name} ---\n"
-        f"{code_body}\n"
-        f"--- FIM ARQUIVO {file_name} ---"
-    )
-
-
 def build_history(history: Any, provider: str) -> list[dict[str, Any]]:
     messages: list[dict[str, Any]] = []
     if not isinstance(history, list):
@@ -868,6 +872,7 @@ async def home():
         "version": APP_VERSION,
         "status": "online",
         "available_providers": get_available_providers(),
+        "persistence_enabled": NEXUS_DB_STORE.is_available,
     }
 
 
@@ -899,7 +904,42 @@ async def health():
         "version": APP_VERSION,
         "available_providers": get_available_providers(),
         "active_sessions": await SESSION_REGISTRY.active_count(),
+        "db_connected": NEXUS_DB_STORE.is_available,
+        "chat_retention_hours": 48,
     }
+
+
+@app.get("/api/chats/recent")
+async def recent_chats_48h(user_id: int):
+    if user_id <= 0:
+        raise HTTPException(status_code=400, detail="user_id inválido.")
+    chats = await NEXUS_DB_STORE.list_recent_chats_48h(user_id=user_id)
+    return {
+        "success": True,
+        "retention_hours": 48,
+        "chats": chats,
+    }
+
+
+@app.get("/api/preferences/{user_id}")
+async def read_preferences(user_id: int):
+    prefs = await NEXUS_DB_STORE.get_user_preferences(user_id=user_id)
+    return {"success": True, "preferences": prefs}
+
+
+@app.post("/api/preferences")
+async def save_preferences(req: PreferencesRequest):
+    saved = await NEXUS_DB_STORE.upsert_user_preferences(
+        req.user_id,
+        {
+            "default_provider": req.default_provider,
+            "primary_agent": req.primary_agent,
+            "agent_count": req.agent_count,
+            "code_mode": req.code_mode,
+            "selected_agents": [item.model_dump() for item in (req.selected_agents or [])],
+        },
+    )
+    return {"success": saved}
 
 
 @app.post("/api/session/create")
@@ -934,10 +974,12 @@ async def session_inspect(
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc))
 
+    history_48h = await NEXUS_DB_STORE.get_session_history_48h(session_id, limit=MAX_STORED_HISTORY_PER_SESSION)
     return {
         "success": True,
         "session_id": sess.session_id,
-        "history_count": len(sess.history),
+        "history_count": len(history_48h or sess.history),
+        "history": history_48h or sess.history,
         "recent_results_count": len(sess.recent_results),
         **sess.to_usage_dict(),
         "version": APP_VERSION,
@@ -1009,24 +1051,10 @@ async def ask_gemini(
     if resp.status_code != 200:
         raise RuntimeError(f"Gemini HTTP {resp.status_code}: {resp.text[:200]}")
 
-    try:
-        result = resp.json()
-    except Exception as exc:
-        raise RuntimeError(f"JSON inválido do Gemini: {exc}") from exc
-
-    if not isinstance(result, dict):
-        raise RuntimeError("Resposta JSON do Gemini inválida.")
-
+    result = resp.json()
     cands = result.get("candidates", [])
-    if not isinstance(cands, list) or not cands:
-        raise RuntimeError("Gemini não retornou candidatos.")
     parts = cands[0].get("content", {}).get("parts", [])
-    if not isinstance(parts, list):
-        raise RuntimeError("Estrutura de parts inválida no Gemini.")
     reply = "\n".join(p.get("text", "") for p in parts if isinstance(p, dict) and p.get("text"))
-    if not reply.strip():
-        raise RuntimeError("Resposta vazia do Gemini.")
-
     usage = result.get("usageMetadata") or {}
     return {
         "reply": reply,
@@ -1062,33 +1090,15 @@ async def ask_openrouter(
         "X-Title": OPENROUTER_APP_NAME,
     }
 
-    try:
-        async with httpx.AsyncClient(timeout=35) as client:
-            resp = await client.post(safe_url, headers=headers, json=payload)
-    except httpx.TimeoutException as exc:
-        raise RuntimeError(f"OpenRouter timeout: {exc}") from exc
-    except httpx.HTTPError as exc:
-        raise RuntimeError(f"OpenRouter erro HTTP: {exc}") from exc
+    async with httpx.AsyncClient(timeout=35) as client:
+        resp = await client.post(safe_url, headers=headers, json=payload)
 
     if resp.status_code != 200:
         raise RuntimeError(f"OpenRouter HTTP {resp.status_code}: {resp.text[:200]}")
 
-    try:
-        result = resp.json()
-    except Exception as exc:
-        raise RuntimeError(f"JSON inválido do OpenRouter: {exc}") from exc
-
-    if not isinstance(result, dict):
-        raise RuntimeError("Resposta JSON do OpenRouter inválida.")
-
+    result = resp.json()
     choices = result.get("choices", [])
-    if not isinstance(choices, list) or not choices:
-        raise RuntimeError("OpenRouter não retornou escolhas.")
-    msg_obj = choices[0].get("message") if isinstance(choices[0], dict) else {}
-    reply = msg_obj.get("content", "") if isinstance(msg_obj, dict) else ""
-    if not isinstance(reply, str) or not reply.strip():
-        raise RuntimeError("Resposta vazia do OpenRouter.")
-
+    reply = choices[0]["message"]["content"]
     usage = result.get("usage") or {}
     return {
         "reply": reply,
@@ -1119,33 +1129,15 @@ async def ask_groq(
     payload = {"model": chosen_model, "messages": messages, "max_completion_tokens": MAX_OUTPUT_TOKENS, "temperature": 0.7, "stream": False}
     headers = {"Authorization": f"Bearer {GROQ_API_KEY}", "Content-Type": "application/json"}
 
-    try:
-        async with httpx.AsyncClient(timeout=35) as client:
-            resp = await client.post(safe_url, headers=headers, json=payload)
-    except httpx.TimeoutException as exc:
-        raise RuntimeError(f"Groq timeout: {exc}") from exc
-    except httpx.HTTPError as exc:
-        raise RuntimeError(f"Groq erro HTTP: {exc}") from exc
+    async with httpx.AsyncClient(timeout=35) as client:
+        resp = await client.post(safe_url, headers=headers, json=payload)
 
     if resp.status_code != 200:
         raise RuntimeError(f"Groq HTTP {resp.status_code}: {resp.text[:200]}")
 
-    try:
-        result = resp.json()
-    except Exception as exc:
-        raise RuntimeError(f"JSON inválido da Groq: {exc}") from exc
-
-    if not isinstance(result, dict):
-        raise RuntimeError("Resposta JSON da Groq inválida.")
-
+    result = resp.json()
     choices = result.get("choices", [])
-    if not isinstance(choices, list) or not choices:
-        raise RuntimeError("Groq não retornou escolhas.")
-    msg_obj = choices[0].get("message") if isinstance(choices[0], dict) else {}
-    reply = msg_obj.get("content", "") if isinstance(msg_obj, dict) else ""
-    if not isinstance(reply, str) or not reply.strip():
-        raise RuntimeError("Resposta vazia da Groq.")
-
+    reply = choices[0]["message"]["content"]
     usage = result.get("usage") or {}
     return {
         "reply": reply,
@@ -1193,33 +1185,15 @@ async def ask_pollinations(
         "Content-Type": "application/json",
     }
 
-    try:
-        async with httpx.AsyncClient(timeout=35) as client:
-            resp = await client.post(safe_url, headers=headers, json=payload)
-    except httpx.TimeoutException as exc:
-        raise RuntimeError(f"Pollinations timeout: {exc}") from exc
-    except httpx.HTTPError as exc:
-        raise RuntimeError(f"Pollinations erro HTTP: {exc}") from exc
+    async with httpx.AsyncClient(timeout=35) as client:
+        resp = await client.post(safe_url, headers=headers, json=payload)
 
     if resp.status_code != 200:
         raise RuntimeError(f"Pollinations HTTP {resp.status_code}: {resp.text[:200]}")
 
-    try:
-        result = resp.json()
-    except Exception as exc:
-        raise RuntimeError(f"JSON inválido da Pollinations: {exc}") from exc
-
-    if not isinstance(result, dict):
-        raise RuntimeError("Resposta JSON da Pollinations inválida.")
-
+    result = resp.json()
     choices = result.get("choices", [])
-    if not isinstance(choices, list) or not choices:
-        raise RuntimeError("Pollinations não retornou escolhas.")
-    msg_obj = choices[0].get("message") if isinstance(choices[0], dict) else {}
-    reply = msg_obj.get("content", "") if isinstance(msg_obj, dict) else ""
-    if not isinstance(reply, str) or not reply.strip():
-        raise RuntimeError("Resposta vazia da Pollinations.")
-
+    reply = choices[0]["message"]["content"]
     usage = result.get("usage") or {}
     return {
         "reply": reply,
@@ -1388,6 +1362,8 @@ async def _run_chat_pipeline(
     on_progress: Any = None,
     header_token: Optional[str] = None,
 ) -> dict[str, Any]:
+    asyncio.create_task(NEXUS_DB_STORE.cleanup_expired_chats(force=False))
+
     uid = extract_user_id(data.player, data.context, data.user_id)
     token = data.session_token or header_token
     is_active = bool(data.is_active if data.is_active is not None else True)
@@ -1447,20 +1423,13 @@ async def _run_chat_pipeline(
         session_id=sess.session_id,
     )
 
-    lua_knowledge_ctx = LUA_KNOWLEDGE_CONNECTOR.retrieve_context(
+    lua_knowledge_ctx = await LUA_KNOWLEDGE_CONNECTOR.retrieve_context_async(
         data.message,
         history=effective_history,
         place_id=place_id,
     )
     if lua_knowledge_ctx:
         player_context = f"{player_context}\n\n{lua_knowledge_ctx}"
-
-    script_delivery = LUA_KNOWLEDGE_CONNECTOR.resolve_script_delivery(
-        query=data.message,
-        place_id=place_id,
-    )
-    if script_delivery.get("allowed") and script_delivery.get("panel"):
-        player_context = f"{player_context}\n\n{_format_script_delivery_block(script_delivery)}"
 
     available = get_available_providers()
     if not available:
