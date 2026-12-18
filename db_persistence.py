@@ -23,6 +23,7 @@ from sqlalchemy import (
 )
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import declarative_base
+from sqlalchemy.pool import NullPool
 
 CHAT_RETENTION_HOURS = int(os.getenv("CHAT_RETENTION_HOURS", "48"))
 DB_CONNECT_RETRIES = int(os.getenv("DB_CONNECT_RETRIES", "3"))
@@ -61,10 +62,10 @@ def _build_ssl_context(sslmode: str) -> ssl.SSLContext:
     return ctx
 
 
-def _normalize_async_database_url(raw_url: str) -> tuple[str, dict[str, Any]]:
+def _normalize_async_database_url(raw_url: str) -> tuple[str, dict[str, Any], bool]:
     cleaned = (raw_url or "").strip()
     if not cleaned:
-        return "", {}
+        return "", {}, False
 
     if cleaned.startswith("postgres://"):
         cleaned = "postgresql+asyncpg://" + cleaned[len("postgres://") :]
@@ -80,15 +81,17 @@ def _normalize_async_database_url(raw_url: str) -> tuple[str, dict[str, Any]]:
     new_query = urlencode(query_pairs)
     final_url = urlunparse(parsed._replace(query=new_query))
 
+    is_pooler_6543 = parsed.port == 6543
     connect_args: dict[str, Any] = {
         "timeout": max(1, DB_CONNECT_TIMEOUT_SECONDS),
     }
-    if parsed.port == 6543:
+    if is_pooler_6543:
         connect_args["statement_cache_size"] = 0
+        connect_args["prepared_statement_cache_size"] = 0
 
     if sslmode in ("require", "verify-ca", "verify-full", "prefer", "allow"):
         connect_args["ssl"] = _build_ssl_context(sslmode)
-    return final_url, connect_args
+    return final_url, connect_args, is_pooler_6543
 
 
 def hash_secret_value(value: str) -> str:
@@ -191,7 +194,7 @@ class NexusPostgresStore:
             return False
 
         async with self._lock:
-            db_url, connect_args = _normalize_async_database_url(raw_url)
+            db_url, connect_args, is_pooler_6543 = _normalize_async_database_url(raw_url)
             if not db_url:
                 self._available = False
                 self._last_error = "DATABASE_URL inválida."
@@ -201,14 +204,18 @@ class NexusPostgresStore:
             for attempt in range(1, max(1, DB_CONNECT_RETRIES) + 1):
                 try:
                     if self._engine is None:
-                        self._engine = create_async_engine(
-                            db_url,
-                            pool_pre_ping=True,
-                            pool_size=5,
-                            max_overflow=5,
-                            pool_recycle=300,
-                            connect_args=connect_args,
-                        )
+                        engine_kwargs: dict[str, Any] = {
+                            "connect_args": connect_args,
+                        }
+                        if is_pooler_6543:
+                            engine_kwargs["poolclass"] = NullPool
+                        else:
+                            engine_kwargs["pool_pre_ping"] = True
+                            engine_kwargs["pool_size"] = 5
+                            engine_kwargs["max_overflow"] = 5
+                            engine_kwargs["pool_recycle"] = 300
+
+                        self._engine = create_async_engine(db_url, **engine_kwargs)
                         self._session_factory = async_sessionmaker(
                             self._engine,
                             expire_on_commit=False,
@@ -220,6 +227,7 @@ class NexusPostgresStore:
 
                     self._available = True
                     self._last_error = ""
+                    print("[NEXUS_DB] init_db OK", flush=True)
                     await self.cleanup_expired_chats(force=True)
                     return True
                 except Exception as exc:
