@@ -25,6 +25,8 @@ from sqlalchemy.orm import declarative_base
 
 CHAT_RETENTION_HOURS = int(os.getenv("CHAT_RETENTION_HOURS", "48"))
 DB_CONNECT_RETRIES = int(os.getenv("DB_CONNECT_RETRIES", "3"))
+MAX_CHATS_PER_USER_48H = int(os.getenv("MAX_CHATS_PER_USER_48H", "10"))
+MAX_CHATS_CREATED_PER_HOUR = int(os.getenv("MAX_CHATS_CREATED_PER_HOUR", "20"))
 
 Base = declarative_base()
 
@@ -363,6 +365,44 @@ class NexusPostgresStore:
         except Exception:
             return None
 
+    async def count_user_chats_48h(self, user_id: int) -> int:
+        if user_id <= 0 or not await self.ensure_ready() or self._session_factory is None:
+            return 0
+        now_dt = _utcnow()
+        try:
+            async with self._session_factory() as session:
+                rows = (
+                    await session.execute(
+                        select(NexusSessionRecord.session_id).where(
+                            NexusSessionRecord.user_id == user_id,
+                            NexusSessionRecord.expires_at > now_dt,
+                        )
+                    )
+                ).scalars().all()
+            return len(rows)
+        except Exception:
+            return 0
+
+    async def count_user_chats_created_last_hour(self, user_id: int) -> int:
+        if user_id <= 0 or not await self.ensure_ready() or self._session_factory is None:
+            return 0
+        now_dt = _utcnow()
+        one_hour_ago = now_dt - timedelta(hours=1)
+        try:
+            async with self._session_factory() as session:
+                rows = (
+                    await session.execute(
+                        select(NexusSessionRecord.session_id).where(
+                            NexusSessionRecord.user_id == user_id,
+                            NexusSessionRecord.created_at >= one_hour_ago,
+                            NexusSessionRecord.expires_at > now_dt,
+                        )
+                    )
+                ).scalars().all()
+            return len(rows)
+        except Exception:
+            return 0
+
     async def upsert_session(
         self,
         *,
@@ -408,6 +448,33 @@ class NexusPostgresStore:
         except Exception as exc:
             self._available = False
             self._last_error = f"session_upsert_error: {str(exc)[:180]}"
+
+    async def get_owned_session_48h(self, session_id: str, user_id: int) -> Optional[dict[str, Any]]:
+        if not session_id or user_id <= 0 or not await self.ensure_ready() or self._session_factory is None:
+            return None
+        now_dt = _utcnow()
+        try:
+            async with self._session_factory() as session:
+                row = (
+                    await session.execute(
+                        select(NexusSessionRecord).where(
+                            NexusSessionRecord.session_id == session_id,
+                            NexusSessionRecord.user_id == user_id,
+                            NexusSessionRecord.expires_at > now_dt,
+                        )
+                    )
+                ).scalar_one_or_none()
+                if row is None:
+                    return None
+                return {
+                    "session_id": row.session_id,
+                    "user_id": row.user_id,
+                    "title": row.title,
+                    "last_activity_at": row.last_activity_at.isoformat(),
+                    "expires_at": row.expires_at.isoformat(),
+                }
+        except Exception:
+            return None
 
     async def get_session_history_48h(self, session_id: str, limit: int = 40) -> list[dict[str, Any]]:
         if not session_id or not await self.ensure_ready() or self._session_factory is None:
