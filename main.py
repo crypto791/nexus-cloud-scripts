@@ -11,7 +11,7 @@ from urllib.parse import urlparse
 from typing import Any, Optional, Literal
 
 import httpx
-from fastapi import FastAPI, Header, HTTPException
+from fastapi import FastAPI, Header, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
@@ -719,7 +719,7 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=ALLOWED_ORIGINS,
     allow_credentials=False,
-    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
     allow_headers=["*"],
 )
 
@@ -920,9 +920,7 @@ async def health():
 
 
 @app.get("/api/chats/recent")
-async def recent_chats_48h(user_id: int):
-    if user_id <= 0:
-        raise HTTPException(status_code=400, detail="user_id inválido.")
+async def recent_chats_48h(user_id: int = Query(..., gt=0)):
     chats = await NEXUS_DB_STORE.list_recent_chats_48h(user_id=user_id)
     return {
         "success": True,
@@ -1027,6 +1025,31 @@ async def session_inspect(
         **sess.to_usage_dict(),
         "version": APP_VERSION,
     }
+
+
+@app.delete("/api/session/{session_id}")
+async def session_delete(
+    session_id: str,
+    user_id: int = Query(..., gt=0),
+    x_session_token: Optional[str] = Header(default=None),
+):
+    owned = await NEXUS_DB_STORE.get_owned_session_48h(session_id, user_id)
+    if owned is None:
+        raise HTTPException(status_code=404, detail="Chat não encontrado para este usuário.")
+
+    async with SESSION_REGISTRY._lock:
+        sess = SESSION_REGISTRY._sessions.get(session_id)
+        if sess is not None:
+            if sess.user_id is not None and sess.user_id != user_id:
+                raise HTTPException(status_code=403, detail="Acesso negado.")
+            if x_session_token and not _verify_session_token(sess.session_id, sess.owner_key, x_session_token):
+                raise HTTPException(status_code=403, detail="Token de sessão inválido.")
+            SESSION_REGISTRY._sessions.pop(session_id, None)
+            if SESSION_REGISTRY._user_latest_session.get(sess.owner_key) == session_id:
+                del SESSION_REGISTRY._user_latest_session[sess.owner_key]
+
+    deleted = await NEXUS_DB_STORE.delete_owned_session(session_id=session_id, user_id=user_id)
+    return {"success": bool(deleted), "session_id": session_id}
 
 
 @app.post("/api/session/heartbeat")
