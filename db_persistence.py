@@ -476,6 +476,41 @@ class NexusPostgresStore:
         except Exception:
             return None
 
+    async def delete_owned_session(self, session_id: str, user_id: int) -> bool:
+        if not session_id or user_id <= 0 or not await self.ensure_ready() or self._session_factory is None:
+            return False
+        try:
+            async with self._session_factory() as session:
+                owned = (
+                    await session.execute(
+                        select(NexusSessionRecord.session_id).where(
+                            NexusSessionRecord.session_id == session_id,
+                            NexusSessionRecord.user_id == user_id,
+                        )
+                    )
+                ).scalar_one_or_none()
+                if owned is None:
+                    return False
+
+                await session.execute(
+                    delete(NexusChatMessage).where(NexusChatMessage.session_id == session_id)
+                )
+                await session.execute(
+                    delete(NexusHiveExecution).where(NexusHiveExecution.session_id == session_id)
+                )
+                res = await session.execute(
+                    delete(NexusSessionRecord).where(
+                        NexusSessionRecord.session_id == session_id,
+                        NexusSessionRecord.user_id == user_id,
+                    )
+                )
+                await session.commit()
+                return bool((res.rowcount or 0) > 0)
+        except Exception as exc:
+            self._available = False
+            self._last_error = f"delete_session_error: {str(exc)[:180]}"
+            return False
+
     async def get_session_history_48h(self, session_id: str, limit: int = 40) -> list[dict[str, Any]]:
         if not session_id or not await self.ensure_ready() or self._session_factory is None:
             return []
