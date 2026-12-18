@@ -12,8 +12,7 @@ from typing import Any, Optional
 # ==============================================================================
 LUA_ALLOWED_PLACE_IDS = "2753915549, 4442272183, 7449423635, 100117331123089, 79091703265657, 85211729168715"
 LUA_KNOWLEDGE_ROOT = ""     # Vazio = ./Bloxfruits/src ao lado deste arquivo
-LUA_RAW_BASE_URL = "https://raw.githubusercontent.com/crypto791/nexus-cloud-scripts/main/Bloxfruits/src
-"       # Ex.: "https://raw.githubusercontent.com/seu-usuario/seu-repo/main/Bloxfruits/src"
+LUA_RAW_BASE_URL = "https://raw.githubusercontent.com/crypto791/nexus-cloud-scripts/main/Bloxfruits/src"       # Ex.: "https://raw.githubusercontent.com/seu-usuario/seu-repo/main/Bloxfruits/src"
 LUA_MAX_INLINE_CHARS = 6000 # Acima disso (ou quando pedir loadstring), gera loadstring com o link
 # ==============================================================================
 
