@@ -28,7 +28,7 @@ def _is_skip_text(text: Optional[str]) -> bool:
     cleaned = text.strip().strip("`").strip()
     return bool(
         re.match(
-            r"^\[?\s*(?:SKIP|NO_CHANGE|SEM_ALTERACAO|SEM_ALTERAÇÃO|NADA_A_ALTERAR)\s*\]?$",
+            r"^\[?\s*(?:SKIP\vert{}NO_CHANGE\vert{}SEM_ALTERACAO\vert{}SEM_ALTERAÇÃO\vert{}NADA_A_ALTERAR)\s*\]?$",
             cleaned,
             re.I,
         )
@@ -100,6 +100,22 @@ class HiveTaskDetector:
         ),
     ]
 
+    # Filtro estrito: evita falsos positivos como "muda agora" ou "preciso hoje"
+    WEB_SEARCH_PATTERNS = [
+        re.compile(
+            r"\b(pesquise|pesquisar|buscar na internet|pesquisa web|google|tavily|"
+            r"patch notes|changelog|documenta[cç][aã]o oficial|api oficial|"
+            r"vers[aã]o atual|deprecat\w*|status do roblox|lan[cç]amento|"
+            r"[uú]ltimas not[ií]cias|not[ií]cia sobre|pre[cç]o atual|cota[cç][aã]o|"
+            r"hoje em dia|pre[cç]o hoje|d[oó]lar hoje|clima hoje|tempo hoje)\b",
+            re.I,
+        ),
+        re.compile(
+            r"\b(atualizad[oa]|novidade[s]?)\b.*\b(roblox|luau|studio|api|2025|2026|2027)\b",
+            re.I,
+        ),
+    ]
+
     HIVE_TRIGGER_PATTERNS = [
         re.compile(
             r"\b(c[oó]digo|script|localscript|modulescript|sistema|minigame|jogo|ui|gui|menu|painel|bot[aõ]o|comando|remote|event|datastore|tween|hitbox|invent[aá]rio|loja|shop|admin|mod|farm|lvl|level|upar|loadstring)\b",
@@ -111,6 +127,40 @@ class HiveTaskDetector:
         ),
         re.compile(r"\b(erro|bug|falha|crash|problema|n[aã]o funciona|trava|lag)\b", re.I),
     ]
+
+    @classmethod
+    def needs_web_search(cls, raw_message: str) -> bool:
+        text = (raw_message or "").strip()
+        if not text or any(p.match(text) for p in cls.SIMPLE_CHAT_PATTERNS):
+            return False
+        return any(p.search(text) for p in cls.WEB_SEARCH_PATTERNS)
+
+    @classmethod
+    def format_search_context_for_agents(cls, search_result: Optional[dict[str, Any]]) -> str:
+        if not isinstance(search_result, dict):
+            return ""
+        if not search_result.get("ok"):
+            err = str(search_result.get("error") or "pesquisa indisponível")
+            return (
+                "PESQUISA WEB (NÃO VERIFICADA / FALHOU): "
+                f"Não foi possível confirmar dados externos ({err}). Não invente fatos, datas ou APIs."
+            )
+        sources = search_result.get("sources") or []
+        src_lines = [
+            f"- {s.get('title', 'Fonte')}: {s.get('url', '')}"
+            for s in sources
+            if isinstance(s, dict) and s.get("url")
+        ]
+        origin = "CACHE COMPARTILHADO" if search_result.get("from_cache") else "TAVILY BASIC"
+        verified_at = search_result.get("verified_at") or "desconhecida"
+        body = str(search_result.get("summary") or "").strip()
+        parts = [
+            f"PESQUISA WEB CONFIRMADA ({origin}, verificado em {verified_at}):",
+            body,
+        ]
+        if src_lines:
+            parts.append("FONTES:\n" + "\n".join(src_lines))
+        return "\n".join(p for p in parts if p).strip()
 
     @classmethod
     def detect(cls, raw_message: str) -> dict[str, Any]:
@@ -723,6 +773,7 @@ class NexusHiveEngine:
         base_code_rules: str,
         is_studio_lite: bool = False,
         on_progress: Optional[ProgressCallback] = None,
+        web_search_context: str = "",
     ) -> dict[str, Any]:
         execution_id = f"exec_{self.session_id[:8]}_{uuid.uuid4().hex[:10]}"
         started_at = time.monotonic()
@@ -735,6 +786,12 @@ class NexusHiveEngine:
         all_improvements: list[str] = []
         all_fixed_errors: list[str] = []
         stage_notes: list[str] = []
+
+        merged_env = (
+            f"{environment_context}\n\n{web_search_context}".strip()
+            if web_search_context
+            else environment_context
+        )
 
         seq = list(self.active_sequence)
         first_key = seq[0]
@@ -750,10 +807,11 @@ class NexusHiveEngine:
         coder_sys = (
             f"Você é {first_spec.display_name} ({', '.join(first_spec.roles)}) no NEXUS HIVE.\n"
             "Você é o criador inicial desta fila: NÃO responda apenas SKIP. Sempre gere a implementação/resposta inicial completa.\n"
+            "Se houver PESQUISA WEB CONFIRMADA, use apenas fatos e fontes dela; se a pesquisa falhou, não invente dados.\n"
             "Se o usuário pedir código ou sistema, use os blocos <codigo> conforme as regras.\n\n"
             + base_code_rules
         )
-        coder_usr = f"AMBIENTE:\n{environment_context}\n\nSOLICITAÇÃO ORIGINAL:\n{prompt}"
+        coder_usr = f"AMBIENTE:\n{merged_env}\n\nSOLICITAÇÃO ORIGINAL:\n{prompt}"
 
         draft = await self._call_agent_safe(
             first_key,
@@ -823,13 +881,13 @@ class NexusHiveEngine:
                 auditor_sys = (
                     f"Você é {spec.display_name} ({role_desc}) no NEXUS HIVE.\n"
                     "Você é o auditor final: NÃO responda apenas SKIP. Audite rigorosamente a resposta/código no estado atual "
-                    "em relação à solicitação original, às regras de código e aos erros técnicos reportados.\n"
+                    "em relação à solicitação original, às regras de código, às evidências de pesquisa web e aos erros técnicos reportados.\n"
                     "Responda APENAS com JSON válido: "
                     "{\"approved\": boolean, \"issues_found\": [string], \"resolved_issues\": [string], \"pending_issues\": [string], \"summary\": string}."
                 )
                 auditor_usr = self._build_stage_user_prompt(
                     prompt=prompt,
-                    environment_context=environment_context,
+                    environment_context=merged_env,
                     current_output=current_output,
                     stage_notes=stage_notes + [f"VALIDAÇÃO TÉCNICA: {tech_errors if tech_errors else 'Sem erros estruturais.'}"],
                     stage_header="RESPOSTA CANDIDATA FINAL PARA AUDITORIA",
@@ -879,7 +937,7 @@ class NexusHiveEngine:
             )
             stage_usr = self._build_stage_user_prompt(
                 prompt=prompt,
-                environment_context=environment_context,
+                environment_context=merged_env,
                 current_output=current_output,
                 stage_notes=stage_notes,
                 stage_header=f"CÓDIGO E RESPOSTA ATUAIS PARA {spec.display_name.upper()} ({role_desc})",
