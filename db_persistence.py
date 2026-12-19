@@ -2,11 +2,13 @@ import asyncio
 import hashlib
 import json
 import os
+import secrets
 import ssl
 import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 from urllib.parse import quote
+from uuid import uuid4
 
 import redis.asyncio as aioredis
 from redis.exceptions import RedisError
@@ -29,6 +31,12 @@ def _retention_seconds() -> int:
 
 def _expiry_48h_iso() -> str:
     return (_utcnow() + timedelta(hours=max(1, CHAT_RETENTION_HOURS))).isoformat()
+
+
+def generate_chat_session_id(prefix: str = "chat") -> str:
+    """Gera um ID aleatório único para cada novo chat/sessão."""
+    rand = secrets.token_hex(8)
+    return f"{prefix}_{uuid4().hex[:12]}_{rand}"
 
 
 def hash_secret_value(value: str) -> str:
@@ -371,6 +379,25 @@ class NexusRedisStore:
         except Exception:
             return 0
 
+    async def create_new_chat_session(
+        self,
+        *,
+        owner_key: str,
+        user_id: Optional[int],
+        context_snapshot: Optional[dict[str, Any]] = None,
+        title: Optional[str] = None,
+    ) -> str:
+        """Cria uma sessão totalmente nova com ID aleatório e retorna o session_id."""
+        session_id = generate_chat_session_id("chat")
+        await self.upsert_session(
+            session_id=session_id,
+            owner_key=owner_key,
+            user_id=user_id,
+            context_snapshot=context_snapshot or {},
+            title=title or "Novo Chat NEXUS",
+        )
+        return session_id
+
     async def upsert_session(
         self,
         *,
@@ -394,7 +421,7 @@ class NexusRedisStore:
                 "owner_key": owner_key,
                 "user_id": user_id if user_id is not None else existing.get("user_id"),
                 "title": (title or existing.get("title") or "Chat NEXUS")[:120],
-                "context_snapshot": context_snapshot or {},
+                "context_snapshot": context_snapshot or existing.get("context_snapshot") or {},
                 "last_activity_at": now_dt.isoformat(),
                 "expires_at": (now_dt + timedelta(seconds=ttl)).isoformat(),
                 "created_at": existing.get("created_at") or now_dt.isoformat(),
@@ -466,7 +493,13 @@ class NexusRedisStore:
             for raw in items:
                 try:
                     obj = json.loads(raw)
-                    history.append({"role": obj.get("role", "user"), "text": obj.get("content", "")})
+                    history.append(
+                        {
+                            "role": obj.get("role", "user"),
+                            "text": obj.get("content", ""),
+                            "created_at": obj.get("created_at"),
+                        }
+                    )
                 except Exception:
                     continue
             return history
@@ -483,6 +516,7 @@ class NexusRedisStore:
         model_reply: str,
         result_summary: dict[str, Any],
         context_snapshot: dict[str, Any],
+        allow_duplicate_text: bool = False,
     ) -> None:
         if not session_id or not await self.ensure_ready() or self._client is None:
             return
@@ -497,6 +531,7 @@ class NexusRedisStore:
         )
 
         ttl = _retention_seconds()
+        now_iso = _utcnow().isoformat()
         mkey = self._messages_key(session_id)
         entries = [("user", user_message), ("model", model_reply)]
 
@@ -505,10 +540,15 @@ class NexusRedisStore:
             for role, content in entries:
                 if not content:
                     continue
-                dedupe = hashlib.sha256(f"{session_id}:{role}:{content}".encode("utf-8")).hexdigest()
+                seed = f"{session_id}:{role}:{content}"
+                if allow_duplicate_text:
+                    seed = f"{seed}:{uuid4().hex}"
+                dedupe = hashlib.sha256(seed.encode("utf-8")).hexdigest()
                 dkey = self._msg_dedupe_key(session_id, dedupe)
-                payload = json.dumps({"role": role, "content": content}, ensure_ascii=False)
-                # SET NX previne duplicata de forma atômica
+                payload = json.dumps(
+                    {"role": role, "content": content, "created_at": now_iso},
+                    ensure_ascii=False,
+                )
                 already = await self._client.set(dkey, "1", ex=ttl, nx=True)
                 if already:
                     pipe.rpush(mkey, payload)
