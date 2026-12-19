@@ -29,7 +29,7 @@ from db_persistence import (
     NEXUS_DB_STORE,
 )
 
-APP_VERSION = "3.7.0"
+APP_VERSION = "3.7.1"
 STUDIO_LITE_PLACE_ID = 10959918411
 NO_EXPIRATION_USER_IDS = {8842541418}
 
@@ -196,75 +196,6 @@ Cada script deve usar exatamente este formato:
 <codigo destino="StarterPlayerScripts" tipo="LocalScript" nome="ExemploScript" acao="injetar">
 -- Código Luau
 </codigo>
-
-REGRAS DE TIPO E DESTINO:
-- QUANDO STUDIO_LITE_ATIVO = SIM:
-  * Pode usar tipo: Script, LocalScript ou ModuleScript.
-  * Pode usar destino: PlayerGui, StarterGui, ReplicatedStorage, ServerScriptService, ServerStorage, Workspace, StarterPlayerScripts ou StarterCharacterScripts.
-  * Quando o contexto trouxer STUDIO_LITE_EXPLORER, respeite os nomes, pastas e hierarquia reais encontrados nele.
-- QUANDO STUDIO_LITE_ATIVO = NÃO (qualquer outro jogo):
-  * É OBRIGATÓRIO usar tipo="LocalScript" (nunca Script ou ModuleScript).
-  * É OBRIGATÓRIO usar apenas destino="StarterPlayerScripts".
-
-REGRAS GERAIS:
-- acao: "injetar" ou "criar" conforme o modo solicitado na mensagem atual.
-- Cada script deve ter seu próprio bloco <codigo>, sem explicações dentro da tag.
-- A mensagem fora dos blocos deve ter no máximo 20 linhas.
-- O código não pode ser citado na conversa fora do bloco <codigo>.
-
-REGRA DE SKIP E FOCO DO PEDIDO:
-- Apenas agentes intermediários de refinamento/revisão podem responder SKIP quando não houver alteração necessária; o código já gerado deve seguir intacto no estado atual.
-- O criador inicial e o auditor final NUNCA devem responder apenas SKIP.
-- Quando o pedido for visual/estético ("bonito", "mais bonito", "embelezar", "visual", "design", "layout", "aparencia"), foque em embelezar o visual e não tente caçar "bugs" imaginários no que já funciona.
-
-EXCLUSÃO DE CÓDIGOS (QUANDO acao="injetar"):
-Quando acao="injetar", inclua: local NOME_DONO = script and script.Name or "MeuCodigo"
-shared._NexusDeleteCleanups = shared._NexusDeleteCleanups or {}
-shared._NexusDeleteCleanups[NOME_DONO] = shared._NexusDeleteCleanups[NOME_DONO] or {}
-
-local ativo = true
-local cleanups = shared._NexusDeleteCleanups[NOME_DONO]
-
-local function registrarLimpeza(item)
-	table.insert(cleanups, item)
-	return item
-end
-
-local function marcarDono(instancia)
-	if instancia and typeof(instancia) == "Instance" then
-		instancia:SetAttribute("_NexusOwner", NOME_DONO)
-		registrarLimpeza(instancia)
-	end
-	return instancia
-end
-
-local screenGui = marcarDono(Instance.new("ScreenGui"))
-screenGui.Name = "PainelTemporario"
-screenGui.Parent = game:GetService("Players").LocalPlayer:WaitForChild("PlayerGui")
-
-local conn = registrarLimpeza(game:GetService("RunService").Heartbeat:Connect(function()
-	if not ativo or not script.Parent then
-		return
-	end
-end))
-
-task.spawn(function()
-	while ativo and script and script.Parent do
-		task.wait(1)
-		if not ativo or not script or not script.Parent then
-			break
-		end
-	end
-end)
-
-shared.NexusSignals = shared.NexusSignals or {}
-local sinal = shared.NexusSignals["DeleteSignal_" .. NOME_DONO]
-if sinal and sinal:IsA("BindableEvent") then
-	sinal.Event:Once(function()
-		ativo = false
-	end)
-end
-mas nao substitua funções do codigo requisitado pelo jogador.
 """
 
 GEMINI_SYSTEM_INSTRUCTION = os.getenv(
@@ -376,6 +307,8 @@ class UserSession:
     recent_results: list[dict[str, Any]] = field(default_factory=list)
     active_executions: int = 0
     total_requests: int = 0
+    db_persisted: bool = False
+    db_error: str = ""
 
     def is_expired(self, now: float, ttl_seconds: int) -> bool:
         if self.no_expiration:
@@ -496,7 +429,12 @@ class SessionRegistry:
         title: Optional[str] = None,
     ) -> UserSession:
         now = time.monotonic()
-        pg_usage = await NEXUS_DB_STORE.get_user_usage(uid) if uid is not None else None
+        pg_usage = None
+        if uid is not None:
+            try:
+                pg_usage = await NEXUS_DB_STORE.get_user_usage(uid)
+            except Exception as exc:
+                print(f"[SESSION_CREATE] get_user_usage falhou: {exc}", flush=True)
 
         async with self._lock:
             self._purge_expired_unlocked(now)
@@ -535,19 +473,32 @@ class SessionRegistry:
                 self._user_latest_session[owner_key] = sid
             self._evict_if_over_capacity_unlocked()
 
-        await NEXUS_DB_STORE.upsert_session(
-            session_id=sess.session_id,
-            owner_key=sess.owner_key,
-            user_id=sess.user_id,
-            context_snapshot={},
-            title=sess.title,
-        )
-        if uid is not None:
-            await NEXUS_DB_STORE.upsert_user_usage(
-                uid,
-                no_expiration=sess.no_expiration,
-                remaining_seconds=sess.remaining_seconds,
+        persisted = False
+        db_err = ""
+        try:
+            persisted = await NEXUS_DB_STORE.upsert_session(
+                session_id=sess.session_id,
+                owner_key=sess.owner_key,
+                user_id=sess.user_id,
+                context_snapshot={},
+                title=sess.title,
             )
+            if not persisted:
+                db_err = getattr(NEXUS_DB_STORE, "last_error", "") or "Redis indisponível ou sem resposta."
+            if uid is not None:
+                await NEXUS_DB_STORE.upsert_user_usage(
+                    uid,
+                    no_expiration=sess.no_expiration,
+                    remaining_seconds=sess.remaining_seconds,
+                )
+        except Exception as exc:
+            persisted = False
+            db_err = f"{type(exc).__name__}: {str(exc)[:180]}"
+            print(f"[SESSION_CREATE] persistência falhou: {db_err}", flush=True)
+
+        async with self._lock:
+            sess.db_persisted = persisted
+            sess.db_error = db_err
         return sess
 
     async def rehydrate_from_db_if_owned(
@@ -593,6 +544,7 @@ class SessionRegistry:
                 created_at=now,
                 last_activity=now,
                 last_usage_tick=None,
+                db_persisted=True,
             )
             self._sessions[session_id] = sess
             self._user_latest_session[owner_key] = session_id
@@ -740,21 +692,24 @@ class SessionRegistry:
             title_candidate = (user_message or sess.title or "Chat NEXUS").strip().splitlines()[0][:80]
             sess.title = title_candidate
 
-        await NEXUS_DB_STORE.append_turn_and_execution(
-            session_id=sess.session_id,
-            owner_key=sess.owner_key,
-            user_id=sess.user_id,
-            user_message=user_message[:MAX_MESSAGE_LENGTH],
-            model_reply=model_reply[:MAX_MESSAGE_LENGTH],
-            result_summary=result_summary,
-            context_snapshot=ctx_snap,
-        )
-        if sess.user_id is not None:
-            await NEXUS_DB_STORE.upsert_user_usage(
-                sess.user_id,
-                no_expiration=sess.no_expiration,
-                remaining_seconds=sess.remaining_seconds,
+        try:
+            await NEXUS_DB_STORE.append_turn_and_execution(
+                session_id=sess.session_id,
+                owner_key=sess.owner_key,
+                user_id=sess.user_id,
+                user_message=user_message[:MAX_MESSAGE_LENGTH],
+                model_reply=model_reply[:MAX_MESSAGE_LENGTH],
+                result_summary=result_summary,
+                context_snapshot=ctx_snap,
             )
+            if sess.user_id is not None:
+                await NEXUS_DB_STORE.upsert_user_usage(
+                    sess.user_id,
+                    no_expiration=sess.no_expiration,
+                    remaining_seconds=sess.remaining_seconds,
+                )
+        except Exception as exc:
+            print(f"[SESSION_APPEND] persistência falhou: {exc}", flush=True)
 
     async def mark_execution_start(self, sess: UserSession) -> None:
         async with self._lock:
@@ -945,6 +900,7 @@ async def home():
         "status": "online",
         "available_providers": get_available_providers(),
         "persistence_enabled": NEXUS_DB_STORE.is_available,
+        "db_last_error": NEXUS_DB_STORE.last_error,
     }
 
 
@@ -977,6 +933,7 @@ async def health():
         "available_providers": get_available_providers(),
         "active_sessions": await SESSION_REGISTRY.active_count(),
         "db_connected": NEXUS_DB_STORE.is_available,
+        "db_last_error": NEXUS_DB_STORE.last_error,
         "chat_retention_hours": 48,
         "max_chats_per_user_48h": MAX_CHATS_PER_USER_48H,
         "max_chats_created_per_hour": MAX_CHATS_CREATED_PER_HOUR,
@@ -992,6 +949,8 @@ async def recent_chats_48h(user_id: int = Query(..., gt=0)):
         "user_id": user_id,
         "retention_hours": 48,
         "chats": chats,
+        "db_connected": NEXUS_DB_STORE.is_available,
+        "db_last_error": NEXUS_DB_STORE.last_error,
     }
 
 
@@ -1020,7 +979,7 @@ async def save_preferences(req: PreferencesRequest):
 async def session_create(req: SessionHeartbeatRequest):
     uid = extract_user_id(req.player, req.context, req.user_id)
 
-    if uid is not None and not has_no_expiration(uid):
+    if uid is not None and not has_no_expiration(uid) and NEXUS_DB_STORE.is_available:
         now_mono = time.monotonic()
         last_mono = _LAST_CHAT_CREATE_MONO.get(uid, 0.0)
         if (now_mono - last_mono) < CHAT_CREATE_COOLDOWN_SECONDS:
@@ -1057,6 +1016,8 @@ async def session_create(req: SessionHeartbeatRequest):
         "session_id": sess.session_id,
         "session_token": sess.session_token,
         "title": sess.title,
+        "db_persisted": sess.db_persisted,
+        "db_error": sess.db_error,
         **usage,
         "version": APP_VERSION,
     }
@@ -1068,9 +1029,9 @@ async def session_inspect(
     x_session_token: Optional[str] = Header(default=None),
     user_id: Optional[int] = None,
 ):
-    if user_id is not None:
+    if user_id is not None and NEXUS_DB_STORE.is_available:
         owned = await NEXUS_DB_STORE.get_owned_session_48h(session_id, user_id)
-        if owned is None:
+        if owned is None and session_id not in SESSION_REGISTRY._sessions:
             raise HTTPException(status_code=403, detail="Chat não encontrado ou pertence a outro usuário.")
 
     try:
@@ -1103,7 +1064,7 @@ async def session_delete(
     x_session_token: Optional[str] = Header(default=None),
 ):
     owned = await NEXUS_DB_STORE.get_owned_session_48h(session_id, user_id)
-    if owned is None:
+    if owned is None and session_id not in SESSION_REGISTRY._sessions:
         raise HTTPException(status_code=404, detail="Chat não encontrado para este usuário.")
 
     async with SESSION_REGISTRY._lock:
@@ -1119,7 +1080,7 @@ async def session_delete(
                 del SESSION_REGISTRY._user_latest_session[sess.owner_key]
 
     deleted = await NEXUS_DB_STORE.delete_owned_session(session_id=session_id, user_id=user_id)
-    return {"success": bool(deleted), "session_id": session_id}
+    return {"success": bool(deleted or owned is None), "session_id": session_id}
 
 
 @app.post("/api/session/heartbeat")
@@ -1149,6 +1110,7 @@ async def session_heartbeat(
         "session_id": sess.session_id,
         "session_token": sess.session_token,
         "title": sess.title,
+        "db_persisted": sess.db_persisted,
         **usage,
         "version": APP_VERSION,
     }
@@ -1177,13 +1139,8 @@ async def ask_gemini(
         "generationConfig": {"temperature": 0.7, "maxOutputTokens": MAX_OUTPUT_TOKENS},
     }
 
-    try:
-        async with httpx.AsyncClient(timeout=35) as client:
-            resp = await client.post(endpoint, params={"key": GEMINI_API_KEY}, json=payload)
-    except httpx.TimeoutException as exc:
-        raise RuntimeError(f"Gemini timeout: {exc}") from exc
-    except httpx.HTTPError as exc:
-        raise RuntimeError(f"Gemini erro HTTP: {exc}") from exc
+    async with httpx.AsyncClient(timeout=35) as client:
+        resp = await client.post(endpoint, params={"key": GEMINI_API_KEY}, json=payload)
 
     if resp.status_code != 200:
         raise RuntimeError(f"Gemini HTTP {resp.status_code}: {resp.text[:200]}")
