@@ -402,7 +402,7 @@ class NexusHiveEngine:
         if isinstance(custom_specs, dict):
             for k, ov in custom_specs.items():
                 if k in self.agents and isinstance(ov, dict):
-                    spec = self.agents[k]  # type: ignore[index]
+                    spec = self.agents[k]
                     if isinstance(ov.get("display_name"), str) and ov["display_name"].strip():
                         spec.display_name = ov["display_name"].strip()
                     if ov.get("provider") in ("gemini", "openrouter", "groq", "pollinations"):
