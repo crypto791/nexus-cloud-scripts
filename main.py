@@ -550,6 +550,55 @@ class SessionRegistry:
             )
         return sess
 
+    async def rehydrate_from_db_if_owned(
+        self,
+        session_id: str,
+        user_id: int,
+        session_token: Optional[str] = None,
+    ) -> Optional[UserSession]:
+        owned = await NEXUS_DB_STORE.get_owned_session_48h(session_id, user_id)
+        if owned is None:
+            return None
+
+        owner_key = f"uid:{user_id}"
+        token = (
+            session_token.strip()
+            if (isinstance(session_token, str) and _verify_session_token(session_id, owner_key, session_token))
+            else _sign_session_token(session_id, owner_key)
+        )
+        pg_usage = await NEXUS_DB_STORE.get_user_usage(user_id)
+        no_exp = has_no_expiration(user_id)
+        rem = None if no_exp else (
+            _parse_int(pg_usage.get("remaining_seconds")) if isinstance(pg_usage, dict) else DEFAULT_USAGE_SECONDS
+        )
+        now = time.monotonic()
+        title = str(owned.get("title") or "Chat NEXUS")[:120]
+
+        async with self._lock:
+            existing = self._sessions.get(session_id)
+            if existing is not None:
+                if existing.user_id is not None and existing.user_id != user_id:
+                    return None
+                existing.last_activity = now
+                return existing
+
+            sess = UserSession(
+                session_id=session_id,
+                session_token=token,
+                owner_key=owner_key,
+                user_id=user_id,
+                title=title,
+                no_expiration=no_exp,
+                remaining_seconds=rem,
+                created_at=now,
+                last_activity=now,
+                last_usage_tick=None,
+            )
+            self._sessions[session_id] = sess
+            self._user_latest_session[owner_key] = session_id
+            self._evict_if_over_capacity_unlocked()
+            return sess
+
     async def resolve_or_create_session(
         self,
         *,
@@ -569,13 +618,20 @@ class SessionRegistry:
         async with self._lock:
             self._purge_expired_unlocked(now)
             existing = self._sessions.get(cleaned_sid)
+
+        if existing is None and uid is not None:
+            existing = await self.rehydrate_from_db_if_owned(cleaned_sid, uid, session_token)
+
+        async with self._lock:
             if existing is None:
                 raise PermissionError("Sessão inexistente ou expirada.")
             if existing.is_expired(now, self.ttl_seconds):
                 self._sessions.pop(cleaned_sid, None)
                 raise PermissionError("Sessão expirada.")
 
-            if not _verify_session_token(existing.session_id, existing.owner_key, session_token):
+            token_ok = _verify_session_token(existing.session_id, existing.owner_key, session_token)
+            owned_by_uid = uid is not None and existing.user_id == uid
+            if not token_ok and not owned_by_uid:
                 raise PermissionError("Acesso negado: token de sessão inválido ou ausente.")
 
             if uid is not None and existing.user_id is not None and existing.user_id != uid:
@@ -600,10 +656,17 @@ class SessionRegistry:
         async with self._lock:
             self._purge_expired_unlocked(now)
             sess = self._sessions.get(session_id)
+
+        if sess is None and caller_user_id is not None:
+            sess = await self.rehydrate_from_db_if_owned(session_id, caller_user_id, session_token)
+
+        async with self._lock:
             if sess is None or sess.is_expired(now, self.ttl_seconds):
                 self._sessions.pop(session_id, None)
                 raise PermissionError("Sessão não encontrada ou expirada.")
-            if not _verify_session_token(sess.session_id, sess.owner_key, session_token):
+            token_ok = _verify_session_token(sess.session_id, sess.owner_key, session_token)
+            owned_by_uid = caller_user_id is not None and sess.user_id == caller_user_id
+            if not token_ok and not owned_by_uid:
                 raise PermissionError("Acesso negado à sessão de outro usuário.")
             if caller_user_id is not None and sess.user_id is not None and sess.user_id != caller_user_id:
                 raise PermissionError("Acesso negado: identidade divergente da sessão.")
@@ -1023,6 +1086,7 @@ async def session_inspect(
     return {
         "success": True,
         "session_id": sess.session_id,
+        "session_token": sess.session_token,
         "title": sess.title,
         "history_count": len(history_48h or sess.history),
         "history": history_48h or sess.history,
@@ -1047,9 +1111,8 @@ async def session_delete(
         if sess is not None:
             if sess.user_id is not None and sess.user_id != user_id:
                 raise HTTPException(status_code=403, detail="Acesso negado.")
-            if not x_session_token or not _verify_session_token(
-                sess.session_id, sess.owner_key, x_session_token
-            ):
+            token_ok = x_session_token and _verify_session_token(sess.session_id, sess.owner_key, x_session_token)
+            if not token_ok and sess.user_id != user_id:
                 raise HTTPException(status_code=403, detail="Token de sessão inválido ou ausente.")
             SESSION_REGISTRY._sessions.pop(session_id, None)
             if SESSION_REGISTRY._user_latest_session.get(sess.owner_key) == session_id:
