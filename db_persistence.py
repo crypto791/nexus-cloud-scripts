@@ -34,7 +34,6 @@ def _expiry_48h_iso() -> str:
 
 
 def generate_chat_session_id(prefix: str = "chat") -> str:
-    """Gera um ID aleatório único para cada novo chat/sessão."""
     rand = secrets.token_hex(8)
     return f"{prefix}_{uuid4().hex[:12]}_{rand}"
 
@@ -387,7 +386,6 @@ class NexusRedisStore:
         context_snapshot: Optional[dict[str, Any]] = None,
         title: Optional[str] = None,
     ) -> str:
-        """Cria uma sessão totalmente nova com ID aleatório e retorna o session_id."""
         session_id = generate_chat_session_id("chat")
         await self.upsert_session(
             session_id=session_id,
@@ -406,9 +404,9 @@ class NexusRedisStore:
         user_id: Optional[int],
         context_snapshot: dict[str, Any],
         title: Optional[str] = None,
-    ) -> None:
+    ) -> bool:
         if not session_id or not await self.ensure_ready() or self._client is None:
-            return
+            return False
         now_dt = _utcnow()
         ttl = _retention_seconds()
         exp_ts = (now_dt + timedelta(seconds=ttl)).timestamp()
@@ -434,9 +432,12 @@ class NexusRedisStore:
                 pipe.zadd(zkey, {session_id: exp_ts})
                 pipe.expire(zkey, ttl)
             await pipe.execute()
+            return True
         except Exception as exc:
             self._available = False
             self._last_error = f"session_upsert_error: {str(exc)[:180]}"
+            print(f"[NEXUS_REDIS] {self._last_error}", flush=True)
+            return False
 
     async def get_owned_session_48h(self, session_id: str, user_id: int) -> Optional[dict[str, Any]]:
         if not session_id or user_id <= 0 or not await self.ensure_ready() or self._client is None:
@@ -536,7 +537,7 @@ class NexusRedisStore:
         entries = [("user", user_message), ("model", model_reply)]
 
         try:
-            pipe = self._client.pipeline(transaction=True)
+            to_push: list[str] = []
             for role, content in entries:
                 if not content:
                     continue
@@ -551,7 +552,11 @@ class NexusRedisStore:
                 )
                 already = await self._client.set(dkey, "1", ex=ttl, nx=True)
                 if already:
-                    pipe.rpush(mkey, payload)
+                    to_push.append(payload)
+
+            pipe = self._client.pipeline(transaction=True)
+            if to_push:
+                pipe.rpush(mkey, *to_push)
             pipe.expire(mkey, ttl)
 
             exec_id = str(result_summary.get("execution_id") or "").strip()
@@ -576,6 +581,7 @@ class NexusRedisStore:
         except Exception as exc:
             self._available = False
             self._last_error = f"append_turn_error: {str(exc)[:180]}"
+            print(f"[NEXUS_REDIS] {self._last_error}", flush=True)
 
     async def list_recent_chats_48h(self, user_id: int, limit: int = 25) -> list[dict[str, Any]]:
         if user_id <= 0 or not await self.ensure_ready() or self._client is None:
