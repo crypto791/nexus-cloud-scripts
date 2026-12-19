@@ -28,8 +28,9 @@ from db_persistence import (
     MAX_CHATS_PER_USER_48H,
     NEXUS_DB_STORE,
 )
+from knowledge_cache import NEXUS_KNOWLEDGE_CACHE
 
-APP_VERSION = "3.7.1"
+APP_VERSION = "3.7.4"
 STUDIO_LITE_PLACE_ID = 10959918411
 NO_EXPIRATION_USER_IDS = {8842541418}
 
@@ -98,11 +99,11 @@ def _parse_int(value: Any) -> Optional[int]:
     return None
 
 
-OFFICIAL_GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
-OFFICIAL_OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
-OFFICIAL_GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
-OFFICIAL_POLLINATIONS_URL = "https://gen.pollinations.ai/v1/chat/completions"
-DEFAULT_RENDER_URL = "https://nexus-cloud-vf72.onrender.com"
+OFFICIAL_GEMINI_BASE = "[https://generativelanguage.googleapis.com/v1beta/models](https://generativelanguage.googleapis.com/v1beta/models)"
+OFFICIAL_OPENROUTER_URL = "[https://openrouter.ai/api/v1/chat/completions](https://openrouter.ai/api/v1/chat/completions)"
+OFFICIAL_GROQ_URL = "[https://api.groq.com/openai/v1/chat/completions](https://api.groq.com/openai/v1/chat/completions)"
+OFFICIAL_POLLINATIONS_URL = "[https://gen.pollinations.ai/v1/chat/completions](https://gen.pollinations.ai/v1/chat/completions)"
+DEFAULT_RENDER_URL = "[https://nexus-cloud-vf72.onrender.com](https://nexus-cloud-vf72.onrender.com)"
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 GEMINI_MODEL = _clean_model(os.getenv("GEMINI_MODEL", "gemini-2.5-flash"), "gemini-2.5-flash")
@@ -744,10 +745,12 @@ app.add_middleware(
 @app.on_event("startup")
 async def on_startup() -> None:
     await NEXUS_DB_STORE.init_db()
+    NEXUS_KNOWLEDGE_CACHE.start_background_cleanup()
 
 
 @app.on_event("shutdown")
 async def on_shutdown() -> None:
+    await NEXUS_KNOWLEDGE_CACHE.close()
     await NEXUS_DB_STORE.close()
 
 
@@ -939,6 +942,12 @@ async def health():
         "max_chats_created_per_hour": MAX_CHATS_CREATED_PER_HOUR,
         "chat_create_cooldown_seconds": CHAT_CREATE_COOLDOWN_SECONDS,
     }
+
+
+@app.get("/api/knowledge/stats")
+async def knowledge_stats():
+    stats = await NEXUS_KNOWLEDGE_CACHE.get_stats()
+    return {"success": True, "knowledge_cache": stats}
 
 
 @app.get("/api/chats/recent")
@@ -1527,6 +1536,29 @@ async def _run_chat_pipeline(
     if lua_knowledge_ctx:
         player_context = f"{player_context}\n\n{lua_knowledge_ctx}"
 
+    # Pesquisa compartilhada sob demanda (não dispara em cumprimentos)
+    web_search_ctx = ""
+    web_search_meta: Optional[dict[str, Any]] = None
+    if HiveTaskDetector.needs_web_search(data.message):
+        if on_progress:
+            await on_progress({
+                "agent": "NEXUS Knowledge",
+                "status": "running",
+                "message": "Consultando memória compartilhada / Tavily...",
+                "session_id": sess.session_id,
+            })
+        search_res = await NEXUS_KNOWLEDGE_CACHE.search_with_cache(data.message)
+        web_search_ctx = HiveTaskDetector.format_search_context_for_agents(search_res)
+        web_search_meta = {
+            "ok": search_res.get("ok"),
+            "from_cache": search_res.get("from_cache"),
+            "credits_used": search_res.get("credits_used"),
+            "verified_at": search_res.get("verified_at"),
+            "sources_count": len(search_res.get("sources") or []),
+        }
+        if web_search_ctx:
+            player_context = f"{player_context}\n\n{web_search_ctx}"
+
     available = get_available_providers()
     if not available:
         return {
@@ -1598,6 +1630,7 @@ async def _run_chat_pipeline(
                         base_code_rules=SHARED_CODE_RULES,
                         is_studio_lite=is_studio_lite,
                         on_progress=_emit_isolated if on_progress else None,
+                        web_search_context=web_search_ctx,
                     )
                     final_reply = str(hive_res.get("final_output") or "").strip()
                     if not final_reply:
@@ -1627,6 +1660,7 @@ async def _run_chat_pipeline(
                         "agent_count": len(active_agent_keys),
                         "hive_steps": steps,
                         "hive_panel": hive_res.get("control_panel"),
+                        "knowledge_search": web_search_meta,
                         "reply": final_reply,
                         "response": final_reply,
                         "answer": final_reply,
@@ -1681,6 +1715,7 @@ async def _run_chat_pipeline(
                             "mode": "normal",
                             "agent_count": 1,
                             "hive_steps": [{"agent": prov_name, "status": "done", "message": f"{prov_name} respondeu."}],
+                            "knowledge_search": web_search_meta,
                             "reply": reply,
                             "response": reply,
                             "answer": reply,
