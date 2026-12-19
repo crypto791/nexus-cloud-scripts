@@ -24,6 +24,7 @@ MAX_CACHE_BYTES = int(float(os.getenv("KNOWLEDGE_CACHE_MAX_MB", "500")) * 1024 *
 MAX_RECORD_BYTES = int(os.getenv("KNOWLEDGE_CACHE_MAX_RECORD_BYTES", "32768"))  # 32 KB
 SIMILARITY_THRESHOLD = float(os.getenv("KNOWLEDGE_CACHE_SIMILARITY_THRESHOLD", "0.62"))
 CLEANUP_INTERVAL_SECONDS = int(os.getenv("KNOWLEDGE_CACHE_CLEANUP_INTERVAL", "3600"))  # 1h
+DAILY_SEARCH_LIMIT = int(os.getenv("KNOWLEDGE_CACHE_DAILY_LIMIT", "33"))  # ~990/mês
 
 VOLATILE_PATTERNS = re.compile(
     r"\b(hoje|agora|atual|atualmente|ao vivo|preco|preço|cotacao|cotação|dolar|dólar|"
@@ -39,7 +40,7 @@ SECRET_REDACTION_PATTERNS = [
 
 STOPWORDS_PT_EN = {
     "a", "o", "as", "os", "de", "da", "do", "das", "dos", "e", "em", "no", "na", "nos", "nas",
-    "para", "por", "com", "um", "uma", "qual", "quais", "como", "que", "sobre", "do", "da",
+    "para", "por", "com", "um", "uma", "qual", "quais", "como", "que", "sobre",
     "the", "a", "an", "of", "in", "on", "for", "to", "what", "how", "is", "are", "with",
 }
 
@@ -95,6 +96,7 @@ class NexusKnowledgeCache:
         self._redis: Any = None
         self._local_lock = asyncio.Lock()
         self._local_records: dict[str, dict[str, Any]] = {}
+        self._local_daily_counts: dict[str, int] = {}
         self._local_stats: dict[str, int] = {
             "searches_total": 0,
             "tavily_credits_used": 0,
@@ -102,8 +104,13 @@ class NexusKnowledgeCache:
             "cache_misses": 0,
             "failures": 0,
             "evictions": 0,
+            "quota_blocked": 0,
         }
         self._cleanup_task: Optional[asyncio.Task] = None
+
+    @staticmethod
+    def _today_str() -> str:
+        return datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
     async def _get_redis(self) -> Any:
         if not self.redis_url or aioredis is None:
@@ -159,6 +166,48 @@ class NexusKnowledgeCache:
                 pass
         async with self._local_lock:
             self._local_stats[field] = self._local_stats.get(field, 0) + delta
+
+    async def _get_daily_usage(self) -> int:
+        today = self._today_str()
+        day_key = f"{self.PREFIX}daily:{today}"
+        r = await self._get_redis()
+        if r is not None:
+            try:
+                return int(await r.get(day_key) or 0)
+            except Exception:
+                pass
+        async with self._local_lock:
+            return int(self._local_daily_counts.get(today, 0))
+
+    async def _consume_daily_quota(self) -> tuple[bool, int]:
+        """Retorna (permitido, usado_hoje). Bloqueia ao atingir DAILY_SEARCH_LIMIT."""
+        if DAILY_SEARCH_LIMIT <= 0:
+            return True, 0
+
+        today = self._today_str()
+        day_key = f"{self.PREFIX}daily:{today}"
+        r = await self._get_redis()
+        if r is not None:
+            try:
+                current = int(await r.get(day_key) or 0)
+                if current >= DAILY_SEARCH_LIMIT:
+                    return False, current
+                new_val = int(await r.incr(day_key))
+                if new_val == 1:
+                    await r.expire(day_key, 48 * 3600)
+                if new_val > DAILY_SEARCH_LIMIT:
+                    return False, new_val
+                return True, new_val
+            except Exception:
+                pass
+
+        async with self._local_lock:
+            current = int(self._local_daily_counts.get(today, 0))
+            if current >= DAILY_SEARCH_LIMIT:
+                return False, current
+            new_val = current + 1
+            self._local_daily_counts[today] = new_val
+            return True, new_val
 
     @staticmethod
     def _doc_key(doc_id: str) -> str:
@@ -301,7 +350,7 @@ class NexusKnowledgeCache:
                     records_count += 1
 
                 if total_bytes > MAX_CACHE_BYTES:
-                    entries.sort(key=lambda x: x[1])  # menos acessado / mais antigo primeiro
+                    entries.sort(key=lambda x: x[1])
                     for doc_id, _, size_b in entries:
                         if total_bytes <= MAX_CACHE_BYTES:
                             break
@@ -372,7 +421,7 @@ class NexusKnowledgeCache:
 
         await self._inc_stat("searches_total", 1)
 
-        # 1. Match exato ou semântico antes de gastar crédito Tavily
+        # 1. Match exato ou semântico antes de gastar crédito Tavily ou cota diária
         cached = await self._read_doc(doc_id) or await self._find_semantic_match(normalized)
         if cached is not None:
             now = time.time()
@@ -428,6 +477,20 @@ class NexusKnowledgeCache:
 
         async with self._local_lock:
             try:
+                # 3. Trava dura de 33 pesquisas novas por dia (~990/mês)
+                allowed, used_today = await self._consume_daily_quota()
+                if not allowed:
+                    await self._inc_stat("quota_blocked", 1)
+                    return {
+                        "ok": False,
+                        "from_cache": False,
+                        "credits_used": 0,
+                        "query": cleaned_query,
+                        "error": f"Limite diário de pesquisas atingido ({used_today}/{DAILY_SEARCH_LIMIT}).",
+                        "sources": [],
+                        "summary": "",
+                    }
+
                 await self._inc_stat("cache_misses", 1)
                 result = await TAVILY_CLIENT.search(
                     cleaned_query,
@@ -503,9 +566,11 @@ class NexusKnowledgeCache:
             "cache_misses": 0,
             "failures": 0,
             "evictions": 0,
+            "quota_blocked": 0,
         }
         records_count = 0
         bytes_used = 0
+        used_today = await self._get_daily_usage()
 
         r = await self._get_redis()
         if r is not None:
@@ -535,6 +600,9 @@ class NexusKnowledgeCache:
         return {
             "backend": "redis" if (r is not None) else "memory_fallback",
             "tavily_configured": TAVILY_CLIENT.is_configured,
+            "daily_limit": DAILY_SEARCH_LIMIT,
+            "daily_used": used_today,
+            "daily_remaining": max(0, DAILY_SEARCH_LIMIT - used_today) if DAILY_SEARCH_LIMIT > 0 else None,
             "searches_total": stats["searches_total"],
             "tavily_credits_used": stats["tavily_credits_used"],
             "cache_hits": stats["cache_hits"],
@@ -542,6 +610,7 @@ class NexusKnowledgeCache:
             "cache_hit_rate_percent": hit_rate,
             "failures": stats["failures"],
             "evictions": stats["evictions"],
+            "quota_blocked": stats["quota_blocked"],
             "stored_records": records_count,
             "bytes_used": bytes_used,
             "max_bytes": MAX_CACHE_BYTES,
