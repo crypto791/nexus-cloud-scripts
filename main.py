@@ -30,7 +30,7 @@ from db_persistence import (
 )
 from knowledge_cache import NEXUS_KNOWLEDGE_CACHE
 
-APP_VERSION = "3.7.4"
+APP_VERSION = "3.7.5"
 STUDIO_LITE_PLACE_ID = 10959918411
 NO_EXPIRATION_USER_IDS = {8842541418}
 
@@ -44,6 +44,9 @@ MAX_STORED_HISTORY_PER_SESSION = int(os.getenv("MAX_STORED_HISTORY_PER_SESSION",
 MAX_STORED_RESULTS_PER_SESSION = int(os.getenv("MAX_STORED_RESULTS_PER_SESSION", "10"))
 CHAT_CREATE_COOLDOWN_SECONDS = int(os.getenv("CHAT_CREATE_COOLDOWN_SECONDS", "15"))
 _LAST_CHAT_CREATE_MONO: dict[int, float] = {}
+
+LIVE_EXECUTIONS: dict[str, dict[str, Any]] = {}
+_LIVE_EXEC_LOCK = asyncio.Lock()
 
 SESSION_SIGNING_SECRET = (
     os.getenv("SESSION_SIGNING_SECRET", "").strip()
@@ -99,11 +102,11 @@ def _parse_int(value: Any) -> Optional[int]:
     return None
 
 
-OFFICIAL_GEMINI_BASE = "[https://generativelanguage.googleapis.com/v1beta/models](https://generativelanguage.googleapis.com/v1beta/models)"
-OFFICIAL_OPENROUTER_URL = "[https://openrouter.ai/api/v1/chat/completions](https://openrouter.ai/api/v1/chat/completions)"
-OFFICIAL_GROQ_URL = "[https://api.groq.com/openai/v1/chat/completions](https://api.groq.com/openai/v1/chat/completions)"
-OFFICIAL_POLLINATIONS_URL = "[https://gen.pollinations.ai/v1/chat/completions](https://gen.pollinations.ai/v1/chat/completions)"
-DEFAULT_RENDER_URL = "[https://nexus-cloud-vf72.onrender.com](https://nexus-cloud-vf72.onrender.com)"
+OFFICIAL_GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
+OFFICIAL_OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
+OFFICIAL_GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
+OFFICIAL_POLLINATIONS_URL = "https://gen.pollinations.ai/v1/chat/completions"
+DEFAULT_RENDER_URL = "https://nexus-cloud-vf72.onrender.com"
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 GEMINI_MODEL = _clean_model(os.getenv("GEMINI_MODEL", "gemini-2.5-flash"), "gemini-2.5-flash")
@@ -895,6 +898,30 @@ def get_provider_name(provider: str) -> str:
     return "NEXUS AI"
 
 
+async def _record_live_event(exec_id: str, ev: dict[str, Any], done: bool = False, final_payload: Optional[dict[str, Any]] = None) -> None:
+    async with _LIVE_EXEC_LOCK:
+        entry = LIVE_EXECUTIONS.setdefault(exec_id, {
+            "execution_id": exec_id,
+            "done": False,
+            "updated_at": time.time(),
+            "events": [],
+            "final_payload": None,
+        })
+        entry["updated_at"] = time.time()
+        entry["events"].append(ev)
+        if len(entry["events"]) > 120:
+            entry["events"] = entry["events"][-120:]
+        if done:
+            entry["done"] = True
+            entry["final_payload"] = final_payload
+
+        # Limpeza leve de execuções antigas (> 10 min)
+        cutoff = time.time() - 600
+        stale = [k for k, v in LIVE_EXECUTIONS.items() if v.get("updated_at", 0) < cutoff]
+        for k in stale[:50]:
+            LIVE_EXECUTIONS.pop(k, None)
+
+
 @app.get("/")
 async def home():
     return {
@@ -948,6 +975,23 @@ async def health():
 async def knowledge_stats():
     stats = await NEXUS_KNOWLEDGE_CACHE.get_stats()
     return {"success": True, "knowledge_cache": stats}
+
+
+@app.get("/api/hive/status/{execution_id}")
+async def hive_status(execution_id: str, since: int = Query(default=0, ge=0)):
+    async with _LIVE_EXEC_LOCK:
+        entry = LIVE_EXECUTIONS.get(execution_id)
+        if not entry:
+            raise HTTPException(status_code=404, detail="Execução não encontrada ou expirada.")
+        events = entry["events"][since:]
+        return {
+            "success": True,
+            "execution_id": execution_id,
+            "done": bool(entry["done"]),
+            "total_events": len(entry["events"]),
+            "events": events,
+            "final_payload": entry["final_payload"] if entry["done"] else None,
+        }
 
 
 @app.get("/api/chats/recent")
@@ -1464,8 +1508,10 @@ async def _run_chat_pipeline(
     data: ChatRequest,
     on_progress: Any = None,
     header_token: Optional[str] = None,
+    execution_id: Optional[str] = None,
 ) -> dict[str, Any]:
     await NEXUS_DB_STORE.cleanup_expired_chats(force=False)
+    exec_id = execution_id or f"run_{uuid.uuid4().hex[:12]}"
 
     uid = extract_user_id(data.player, data.context, data.user_id)
     token = data.session_token or header_token
@@ -1481,19 +1527,23 @@ async def _run_chat_pipeline(
             title=data.chat_title,
         )
     except PermissionError as exc:
-        return {
+        err_payload = {
             "success": False,
             "Success": False,
+            "execution_id": exec_id,
             "error": str(exc),
             "message": str(exc),
             "version": APP_VERSION,
         }
+        await _record_live_event(exec_id, {"type": "error", "message": str(exc)}, done=True, final_payload=err_payload)
+        return err_payload
 
     usage = sess.to_usage_dict()
     if usage["expired"]:
-        return {
+        err_payload = {
             "success": False,
             "Success": False,
+            "execution_id": exec_id,
             "error": "Seu tempo de uso disponível acabou.",
             "message": "Seu tempo de uso disponível acabou.",
             "session_id": sess.session_id,
@@ -1502,6 +1552,8 @@ async def _run_chat_pipeline(
             "expired": True,
             "version": APP_VERSION,
         }
+        await _record_live_event(exec_id, {"type": "error", "message": "Tempo esgotado"}, done=True, final_payload=err_payload)
+        return err_payload
 
     place_id = resolve_place_id(data.player, data.context)
     is_studio_lite = is_verified_studio_lite(place_id, data.studio_lite_explorer)
@@ -1536,17 +1588,23 @@ async def _run_chat_pipeline(
     if lua_knowledge_ctx:
         player_context = f"{player_context}\n\n{lua_knowledge_ctx}"
 
+    async def _emit_isolated(ev: dict[str, Any]) -> None:
+        payload_ev = dict(ev)
+        payload_ev["session_id"] = sess.session_id
+        payload_ev["execution_id"] = exec_id
+        await _record_live_event(exec_id, {"type": "step", "step": payload_ev}, done=False)
+        if on_progress:
+            await on_progress(payload_ev)
+
     # Pesquisa compartilhada sob demanda (não dispara em cumprimentos)
     web_search_ctx = ""
     web_search_meta: Optional[dict[str, Any]] = None
     if HiveTaskDetector.needs_web_search(data.message):
-        if on_progress:
-            await on_progress({
-                "agent": "NEXUS Knowledge",
-                "status": "running",
-                "message": "Consultando memória compartilhada / Tavily...",
-                "session_id": sess.session_id,
-            })
+        await _emit_isolated({
+            "agent": "NEXUS Knowledge",
+            "status": "running",
+            "message": "Consultando memória compartilhada / Tavily...",
+        })
         search_res = await NEXUS_KNOWLEDGE_CACHE.search_with_cache(data.message)
         web_search_ctx = HiveTaskDetector.format_search_context_for_agents(search_res)
         web_search_meta = {
@@ -1561,15 +1619,18 @@ async def _run_chat_pipeline(
 
     available = get_available_providers()
     if not available:
-        return {
+        err_payload = {
             "success": False,
             "Success": False,
+            "execution_id": exec_id,
             "error": "Falha ao conectar ao provedor de IA: nenhuma API key configurada no servidor.",
             "message": "Falha ao conectar ao provedor de IA: nenhuma API key configurada no servidor.",
             "session_id": sess.session_id,
             "session_token": sess.session_token,
             "version": APP_VERSION,
         }
+        await _record_live_event(exec_id, {"type": "error", "message": err_payload["error"]}, done=True, final_payload=err_payload)
+        return err_payload
 
     requested_count = _parse_int(data.agent_count)
     agent_count = max(1, min(7, requested_count if requested_count is not None else 7))
@@ -1605,12 +1666,6 @@ async def _run_chat_pipeline(
     user_sem = SESSION_REGISTRY._get_user_semaphore(sess.owner_key)
     await SESSION_REGISTRY.mark_execution_start(sess)
 
-    async def _emit_isolated(ev: dict[str, Any]) -> None:
-        if on_progress:
-            payload_ev = dict(ev)
-            payload_ev["session_id"] = sess.session_id
-            await on_progress(payload_ev)
-
     try:
         async with SESSION_REGISTRY._global_sem:
             async with user_sem:
@@ -1624,12 +1679,35 @@ async def _run_chat_pipeline(
                         role_overrides=role_overrides,
                         custom_specs=custom_specs,
                     )
+
+                    fila_inicial = []
+                    for i, k in enumerate(active_agent_keys):
+                        spec_obj = engine.agents[k]
+                        fila_inicial.append({
+                            "agent_key": k,
+                            "agent": spec_obj.display_name,
+                            "status": "running" if i == 0 else "waiting",
+                            "message": "Criando modelo base..." if i == 0 else "Aguardando na fila...",
+                        })
+                    queue_ev = {
+                        "type": "hive_queue",
+                        "agent": "NEXUS HIVE",
+                        "status": "running",
+                        "message": "Fila iniciada",
+                        "session_id": sess.session_id,
+                        "execution_id": exec_id,
+                        "agents": fila_inicial,
+                    }
+                    await _record_live_event(exec_id, queue_ev, done=False)
+                    if on_progress:
+                        await on_progress(queue_ev)
+
                     hive_res = await engine.execute(
                         prompt=effective_prompt,
                         environment_context=player_context,
                         base_code_rules=SHARED_CODE_RULES,
                         is_studio_lite=is_studio_lite,
-                        on_progress=_emit_isolated if on_progress else None,
+                        on_progress=_emit_isolated,
                         web_search_context=web_search_ctx,
                     )
                     final_reply = str(hive_res.get("final_output") or "").strip()
@@ -1644,18 +1722,19 @@ async def _run_chat_pipeline(
                         final_reply,
                         {
                             "session_id": sess.session_id,
-                            "execution_id": hive_res.get("execution_id"),
+                            "execution_id": exec_id,
                             "provider": "hive",
                             "agent_count": len(active_agent_keys),
                             "approved": hive_res.get("approved"),
                         },
                     )
                     latest_usage = sess.to_usage_dict()
-                    return {
+                    payload = {
                         "success": True,
                         "Success": True,
                         "session_id": sess.session_id,
                         "session_token": sess.session_token,
+                        "execution_id": exec_id,
                         "mode": "hive_beautify" if beautify_mode else ("hive_relay" if data.feedback_negative else "hive"),
                         "agent_count": len(active_agent_keys),
                         "hive_steps": steps,
@@ -1672,6 +1751,8 @@ async def _run_chat_pipeline(
                         "expired": latest_usage["expired"],
                         "version": APP_VERSION,
                     }
+                    await _record_live_event(exec_id, {"type": "done"}, done=True, final_payload=payload)
+                    return payload
 
                 primary_prov = (primary_entry or {}).get("provider") or ""
                 primary_model = (primary_entry or {}).get("model_id") or None
@@ -1685,8 +1766,7 @@ async def _run_chat_pipeline(
                 for prov in candidates:
                     prov_name = get_provider_name(prov)
                     chosen_model_arg = primary_model if prov == primary_prov else None
-                    if on_progress:
-                        await _emit_isolated({"agent": prov_name, "status": "running", "message": f"{prov_name} respondendo..."})
+                    await _emit_isolated({"agent": prov_name, "status": "running", "message": f"{prov_name} respondendo..."})
                     try:
                         res = await _call_single_provider(
                             prov,
@@ -1702,16 +1782,18 @@ async def _run_chat_pipeline(
                             reply,
                             {
                                 "session_id": sess.session_id,
+                                "execution_id": exec_id,
                                 "provider": prov,
                                 "model": res["model"],
                             },
                         )
                         latest_usage = sess.to_usage_dict()
-                        return {
+                        payload = {
                             "success": True,
                             "Success": True,
                             "session_id": sess.session_id,
                             "session_token": sess.session_token,
+                            "execution_id": exec_id,
                             "mode": "normal",
                             "agent_count": 1,
                             "hive_steps": [{"agent": prov_name, "status": "done", "message": f"{prov_name} respondeu."}],
@@ -1728,31 +1810,39 @@ async def _run_chat_pipeline(
                             "expired": latest_usage["expired"],
                             "version": APP_VERSION,
                         }
+                        await _record_live_event(exec_id, {"type": "done"}, done=True, final_payload=payload)
+                        return payload
                     except Exception as exc:
                         errors.append(f"{prov}: {type(exc).__name__}: {str(exc)[:180]}")
 
                 raise RuntimeError(" | ".join(errors))
 
     except asyncio.CancelledError:
-        return {
+        err_payload = {
             "success": False,
             "Success": False,
             "session_id": sess.session_id,
+            "execution_id": exec_id,
             "error": "Execução cancelada.",
             "message": "Execução cancelada.",
             "version": APP_VERSION,
         }
+        await _record_live_event(exec_id, {"type": "error", "message": "Cancelado"}, done=True, final_payload=err_payload)
+        return err_payload
     except Exception as exc:
         err_detail = str(exc)[:300]
-        return {
+        err_payload = {
             "success": False,
             "Success": False,
             "session_id": sess.session_id,
             "session_token": sess.session_token,
+            "execution_id": exec_id,
             "error": f"Falha ao conectar ao provedor de IA: {err_detail}",
             "message": f"Falha ao conectar ao provedor de IA: {err_detail}",
             "version": APP_VERSION,
         }
+        await _record_live_event(exec_id, {"type": "error", "message": err_detail}, done=True, final_payload=err_payload)
+        return err_payload
     finally:
         await SESSION_REGISTRY.mark_execution_end(sess)
 
@@ -1771,9 +1861,14 @@ async def chat_stream(
     x_session_token: Optional[str] = Header(default=None),
 ):
     queue: asyncio.Queue[Optional[dict[str, Any]]] = asyncio.Queue()
+    exec_id = f"run_{uuid.uuid4().hex[:12]}"
 
     async def _push_progress(step_info: dict[str, Any]) -> None:
-        await queue.put({"type": "step", "step": step_info})
+        ev_type = step_info.get("type") or "step"
+        if ev_type == "hive_queue":
+            await queue.put(step_info)
+        else:
+            await queue.put({"type": "step", "step": step_info})
 
     async def _worker() -> None:
         try:
@@ -1781,6 +1876,7 @@ async def chat_stream(
                 data,
                 on_progress=_push_progress,
                 header_token=x_session_token,
+                execution_id=exec_id,
             )
             await queue.put({"type": "done", "payload": final_payload})
         except asyncio.CancelledError:
@@ -1789,6 +1885,7 @@ async def chat_stream(
                 "payload": {
                     "success": False,
                     "Success": False,
+                    "execution_id": exec_id,
                     "error": "Stream cancelado.",
                     "version": APP_VERSION,
                 },
@@ -1799,6 +1896,7 @@ async def chat_stream(
                 "payload": {
                     "success": False,
                     "Success": False,
+                    "execution_id": exec_id,
                     "error": f"Falha no stream: {str(exc)[:250]}",
                     "version": APP_VERSION,
                 },
@@ -1825,6 +1923,7 @@ async def chat_stream(
         headers={
             "Cache-Control": "no-cache, no-transform",
             "X-Accel-Buffering": "no",
+            "X-Execution-Id": exec_id,
         },
     )
 
