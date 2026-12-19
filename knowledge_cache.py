@@ -44,6 +44,19 @@ STOPWORDS_PT_EN = {
     "the", "a", "an", "of", "in", "on", "for", "to", "what", "how", "is", "are", "with",
 }
 
+QUOTA_LUA_SCRIPT = """
+local current = tonumber(redis.call('GET', KEYS[1]) or '0')
+local limit = tonumber(ARGV[1])
+if limit > 0 and current >= limit then
+    return {0, current}
+end
+local next_val = redis.call('INCR', KEYS[1])
+if next_val == 1 then
+    redis.call('EXPIRE', KEYS[1], tonumber(ARGV[2]))
+end
+return {1, next_val}
+"""
+
 
 def normalize_query(text: str) -> str:
     s = unicodedata.normalize("NFKD", str(text or "").lower())
@@ -117,13 +130,14 @@ class NexusKnowledgeCache:
             return None
         if self._redis is None:
             try:
-                self._redis = aioredis.from_url(
+                client = aioredis.from_url(
                     self.redis_url,
                     decode_responses=True,
                     socket_connect_timeout=4.0,
                     socket_timeout=4.0,
                 )
-                await self._redis.ping()
+                await client.ping()
+                self._redis = client
             except Exception:
                 self._redis = None
         return self._redis
@@ -180,7 +194,7 @@ class NexusKnowledgeCache:
             return int(self._local_daily_counts.get(today, 0))
 
     async def _consume_daily_quota(self) -> tuple[bool, int]:
-        """Retorna (permitido, usado_hoje). Bloqueia ao atingir DAILY_SEARCH_LIMIT."""
+        """Consome 1 unidade da cota diária de forma atômica."""
         if DAILY_SEARCH_LIMIT <= 0:
             return True, 0
 
@@ -189,15 +203,10 @@ class NexusKnowledgeCache:
         r = await self._get_redis()
         if r is not None:
             try:
-                current = int(await r.get(day_key) or 0)
-                if current >= DAILY_SEARCH_LIMIT:
-                    return False, current
-                new_val = int(await r.incr(day_key))
-                if new_val == 1:
-                    await r.expire(day_key, 48 * 3600)
-                if new_val > DAILY_SEARCH_LIMIT:
-                    return False, new_val
-                return True, new_val
+                res = await r.eval(QUOTA_LUA_SCRIPT, 1, day_key, str(DAILY_SEARCH_LIMIT), str(48 * 3600))
+                allowed = bool(int(res[0]) == 1)
+                used = int(res[1])
+                return allowed, used
             except Exception:
                 pass
 
@@ -260,8 +269,10 @@ class NexusKnowledgeCache:
         r = await self._get_redis()
         if r is not None:
             try:
-                await r.set(self._doc_key(doc_id), serialized, ex=ttl)
-                await r.zadd(self.INDEX_KEY, {doc_id: score})
+                async with r.pipeline(transaction=False) as pipe:
+                    pipe.set(self._doc_key(doc_id), serialized, ex=ttl)
+                    pipe.zadd(self.INDEX_KEY, {doc_id: score})
+                    await pipe.execute()
                 return
             except Exception:
                 pass
@@ -321,33 +332,36 @@ class NexusKnowledgeCache:
                 all_ids = await r.zrange(self.INDEX_KEY, 0, -1)
                 entries: list[tuple[str, float, int]] = []
 
-                for doc_id in all_ids:
-                    raw = await r.get(self._doc_key(doc_id))
-                    if not raw:
-                        await r.zrem(self.INDEX_KEY, doc_id)
-                        removed_expired += 1
-                        continue
-                    try:
-                        doc = json.loads(raw)
-                    except Exception:
-                        await r.delete(self._doc_key(doc_id))
-                        await r.zrem(self.INDEX_KEY, doc_id)
-                        removed_expired += 1
-                        continue
+                if all_ids:
+                    keys = [self._doc_key(doc_id) for doc_id in all_ids]
+                    raw_docs = await r.mget(keys)
 
-                    if float(doc.get("expires_at") or 0) <= now:
-                        await r.delete(self._doc_key(doc_id))
-                        await r.zrem(self.INDEX_KEY, doc_id)
-                        removed_expired += 1
-                        continue
+                    for doc_id, raw in zip(all_ids, raw_docs):
+                        if not raw:
+                            await r.zrem(self.INDEX_KEY, doc_id)
+                            removed_expired += 1
+                            continue
+                        try:
+                            doc = json.loads(raw)
+                        except Exception:
+                            await r.delete(self._doc_key(doc_id))
+                            await r.zrem(self.INDEX_KEY, doc_id)
+                            removed_expired += 1
+                            continue
 
-                    size_b = int(doc.get("size_bytes") or len(raw.encode("utf-8")))
-                    hits = int(doc.get("hits") or 0)
-                    last_acc = float(doc.get("last_accessed_at") or doc.get("verified_ts") or now)
-                    lru_score = last_acc + (hits * 7200.0)
-                    entries.append((doc_id, lru_score, size_b))
-                    total_bytes += size_b
-                    records_count += 1
+                        if float(doc.get("expires_at") or 0) <= now:
+                            await r.delete(self._doc_key(doc_id))
+                            await r.zrem(self.INDEX_KEY, doc_id)
+                            removed_expired += 1
+                            continue
+
+                        size_b = int(doc.get("size_bytes") or len(raw.encode("utf-8")))
+                        hits = int(doc.get("hits") or 0)
+                        last_acc = float(doc.get("last_accessed_at") or doc.get("verified_ts") or now)
+                        lru_score = last_acc + (hits * 7200.0)
+                        entries.append((doc_id, lru_score, size_b))
+                        total_bytes += size_b
+                        records_count += 1
 
                 if total_bytes > MAX_CACHE_BYTES:
                     entries.sort(key=lambda x: x[1])
@@ -445,19 +459,19 @@ class NexusKnowledgeCache:
                 "sources": cached.get("sources", []),
             }
 
-        # 2. Single-flight lock para evitar pesquisas duplicadas simultâneas
+        # 2. Single-flight lock distribuído para evitar pesquisas duplicadas simultâneas
         lock_key = f"{self.LOCK_PREFIX}{doc_id}"
         r = await self._get_redis()
         lock_acquired = False
 
         if r is not None:
             try:
-                lock_acquired = bool(await r.set(lock_key, "1", ex=25, nx=True))
+                lock_acquired = bool(await r.set(lock_key, "1", ex=30, nx=True))
             except Exception:
                 lock_acquired = False
 
         if not lock_acquired and r is not None:
-            for _ in range(12):
+            for _ in range(16):
                 await asyncio.sleep(0.5)
                 cached_after_wait = await self._read_doc(doc_id) or await self._find_semantic_match(normalized)
                 if cached_after_wait is not None:
@@ -475,88 +489,87 @@ class NexusKnowledgeCache:
                         "sources": cached_after_wait.get("sources", []),
                     }
 
-        async with self._local_lock:
-            try:
-                # 3. Trava dura de 33 pesquisas novas por dia (~990/mês)
-                allowed, used_today = await self._consume_daily_quota()
-                if not allowed:
-                    await self._inc_stat("quota_blocked", 1)
-                    return {
-                        "ok": False,
-                        "from_cache": False,
-                        "credits_used": 0,
-                        "query": cleaned_query,
-                        "error": f"Limite diário de pesquisas atingido ({used_today}/{DAILY_SEARCH_LIMIT}).",
-                        "sources": [],
-                        "summary": "",
-                    }
-
-                await self._inc_stat("cache_misses", 1)
-                result = await TAVILY_CLIENT.search(
-                    cleaned_query,
-                    search_depth="basic",
-                    max_results=5,
-                    include_answer=True,
-                )
-                now = time.time()
-                verified_iso = datetime.now(timezone.utc).isoformat()
-                ttl = VOLATILE_TTL_SECONDS if volatile else DEFAULT_TTL_SECONDS
-                safe_summary = redact_secrets(result.get("summary", ""))
-                safe_sources = [
-                    {
-                        "title": redact_secrets(s.get("title", "Fonte")),
-                        "url": str(s.get("url") or ""),
-                    }
-                    for s in (result.get("sources") or [])
-                    if isinstance(s, dict)
-                ]
-
-                doc = {
-                    "id": doc_id,
-                    "query": cleaned_query,
-                    "normalized_query": normalized,
-                    "volatile": volatile,
-                    "summary": safe_summary,
-                    "sources": safe_sources,
-                    "verified_at": verified_iso,
-                    "verified_ts": now,
-                    "last_accessed_at": now,
-                    "expires_at": now + ttl,
-                    "hits": 1,
-                }
-                await self._write_doc(doc)
-                credits_used = int(result.get("credits_used") or 1)
-                await self._inc_stat("tavily_credits_used", credits_used)
-
-                return {
-                    "ok": True,
-                    "from_cache": False,
-                    "credits_used": credits_used,
-                    "query": cleaned_query,
-                    "normalized_query": normalized,
-                    "volatile": volatile,
-                    "verified_at": verified_iso,
-                    "hits": 1,
-                    "summary": safe_summary,
-                    "sources": safe_sources,
-                }
-            except TavilyError as exc:
-                await self._inc_stat("failures", 1)
+        try:
+            # 3. Trava dura atômica de pesquisas novas por dia (~990/mês)
+            allowed, used_today = await self._consume_daily_quota()
+            if not allowed:
+                await self._inc_stat("quota_blocked", 1)
                 return {
                     "ok": False,
                     "from_cache": False,
                     "credits_used": 0,
                     "query": cleaned_query,
-                    "error": str(exc),
+                    "error": f"Limite diário de pesquisas atingido ({used_today}/{DAILY_SEARCH_LIMIT}).",
                     "sources": [],
                     "summary": "",
                 }
-            finally:
-                if r is not None and lock_acquired:
-                    try:
-                        await r.delete(lock_key)
-                    except Exception:
-                        pass
+
+            await self._inc_stat("cache_misses", 1)
+            result = await TAVILY_CLIENT.search(
+                cleaned_query,
+                search_depth="basic",
+                max_results=5,
+                include_answer=True,
+            )
+            now = time.time()
+            verified_iso = datetime.now(timezone.utc).isoformat()
+            ttl = VOLATILE_TTL_SECONDS if volatile else DEFAULT_TTL_SECONDS
+            safe_summary = redact_secrets(result.get("summary", ""))
+            safe_sources = [
+                {
+                    "title": redact_secrets(s.get("title", "Fonte")),
+                    "url": str(s.get("url") or ""),
+                }
+                for s in (result.get("sources") or [])
+                if isinstance(s, dict)
+            ]
+
+            doc = {
+                "id": doc_id,
+                "query": cleaned_query,
+                "normalized_query": normalized,
+                "volatile": volatile,
+                "summary": safe_summary,
+                "sources": safe_sources,
+                "verified_at": verified_iso,
+                "verified_ts": now,
+                "last_accessed_at": now,
+                "expires_at": now + ttl,
+                "hits": 1,
+            }
+            await self._write_doc(doc)
+            credits_used = int(result.get("credits_used") or 1)
+            await self._inc_stat("tavily_credits_used", credits_used)
+
+            return {
+                "ok": True,
+                "from_cache": False,
+                "credits_used": credits_used,
+                "query": cleaned_query,
+                "normalized_query": normalized,
+                "volatile": volatile,
+                "verified_at": verified_iso,
+                "hits": 1,
+                "summary": safe_summary,
+                "sources": safe_sources,
+            }
+        except TavilyError as exc:
+            await self._inc_stat("failures", 1)
+            return {
+                "ok": False,
+                "from_cache": False,
+                "credits_used": 0,
+                "query": cleaned_query,
+                "error": str(exc),
+                "sources": [],
+                "summary": "",
+            }
+        finally:
+            if r is not None and lock_acquired:
+                try:
+                    await r.delete(lock_key)
+                except Exception:
+                    pass
 
     async def get_stats(self) -> dict[str, Any]:
         stats = {
@@ -581,10 +594,11 @@ class NexusKnowledgeCache:
 
                 doc_ids = await r.zrange(self.INDEX_KEY, 0, -1)
                 records_count = len(doc_ids)
-                for doc_id in doc_ids:
-                    raw = await r.get(self._doc_key(doc_id))
-                    if raw:
-                        bytes_used += len(raw.encode("utf-8"))
+                if doc_ids:
+                    raw_docs = await r.mget([self._doc_key(doc_id) for doc_id in doc_ids])
+                    for raw in raw_docs:
+                        if raw:
+                            bytes_used += len(raw.encode("utf-8"))
             except Exception:
                 pass
         else:
