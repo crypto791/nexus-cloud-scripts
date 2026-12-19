@@ -342,6 +342,10 @@ def has_no_expiration(user_id: Optional[int]) -> bool:
     return user_id is not None and user_id in NO_EXPIRATION_USER_IDS
 
 
+def _generate_random_session_id() -> str:
+    return f"chat_{uuid.uuid4().hex[:14]}_{uuid.uuid4().hex[:6]}"
+
+
 def _sign_session_token(session_id: str, owner_key: str) -> str:
     payload = f"{session_id}:{owner_key}".encode("utf-8")
     digest = hmac.new(SESSION_SIGNING_SECRET.encode("utf-8"), payload, hashlib.sha256).hexdigest()
@@ -361,6 +365,7 @@ class UserSession:
     session_token: str
     owner_key: str
     user_id: Optional[int]
+    title: str
     no_expiration: bool
     remaining_seconds: Optional[int]
     created_at: float
@@ -484,13 +489,18 @@ class SessionRegistry:
                 "last_seen": now if is_active else None,
             }
 
-    async def create_session(self, uid: Optional[int], is_active: bool = True) -> UserSession:
+    async def create_session(
+        self,
+        uid: Optional[int],
+        is_active: bool = True,
+        title: Optional[str] = None,
+    ) -> UserSession:
         now = time.monotonic()
         pg_usage = await NEXUS_DB_STORE.get_user_usage(uid) if uid is not None else None
 
         async with self._lock:
             self._purge_expired_unlocked(now)
-            sid = f"sess_{uuid.uuid4().hex[:16]}"
+            sid = _generate_random_session_id()
             owner_key = self._canonical_owner_key(uid, sid)
             token = _sign_session_token(sid, owner_key)
             no_exp = has_no_expiration(uid)
@@ -512,6 +522,7 @@ class SessionRegistry:
                 session_token=token,
                 owner_key=owner_key,
                 user_id=uid,
+                title=(title or "Novo Chat NEXUS")[:120],
                 no_expiration=no_exp,
                 remaining_seconds=initial_rem,
                 created_at=now,
@@ -524,12 +535,12 @@ class SessionRegistry:
                 self._user_latest_session[owner_key] = sid
             self._evict_if_over_capacity_unlocked()
 
-        # Persistência essencial: aguardar confirmação evita sessão fantasma após restart.
         await NEXUS_DB_STORE.upsert_session(
             session_id=sess.session_id,
             owner_key=sess.owner_key,
             user_id=sess.user_id,
             context_snapshot={},
+            title=sess.title,
         )
         if uid is not None:
             await NEXUS_DB_STORE.upsert_user_usage(
@@ -546,45 +557,38 @@ class SessionRegistry:
         requested_session_id: Optional[str],
         session_token: Optional[str],
         is_active: bool = True,
+        force_new_session: bool = False,
+        title: Optional[str] = None,
     ) -> UserSession:
         now = time.monotonic()
+        cleaned_sid = (requested_session_id or "").strip()
+
+        if force_new_session or not cleaned_sid:
+            return await self.create_session(uid=uid, is_active=is_active, title=title)
+
         async with self._lock:
             self._purge_expired_unlocked(now)
+            existing = self._sessions.get(cleaned_sid)
+            if existing is None:
+                raise PermissionError("Sessão inexistente ou expirada.")
+            if existing.is_expired(now, self.ttl_seconds):
+                self._sessions.pop(cleaned_sid, None)
+                raise PermissionError("Sessão expirada.")
 
-            if requested_session_id:
-                existing = self._sessions.get(requested_session_id)
-                if existing is None:
-                    raise PermissionError("Sessão inexistente ou expirada.")
-                if existing.is_expired(now, self.ttl_seconds):
-                    self._sessions.pop(requested_session_id, None)
-                    raise PermissionError("Sessão expirada.")
+            if not _verify_session_token(existing.session_id, existing.owner_key, session_token):
+                raise PermissionError("Acesso negado: token de sessão inválido ou ausente.")
 
-                if not _verify_session_token(existing.session_id, existing.owner_key, session_token):
-                    raise PermissionError("Acesso negado: token de sessão inválido ou ausente.")
+            if uid is not None and existing.user_id is not None and existing.user_id != uid:
+                raise PermissionError("Acesso negado: sessão pertence a outro usuário.")
 
-                if uid is not None and existing.user_id is not None and existing.user_id != uid:
-                    raise PermissionError("Acesso negado: sessão pertence a outro usuário.")
+            if uid is not None and existing.user_id is None:
+                existing.user_id = uid
+                existing.owner_key = f"uid:{uid}"
+                existing.session_token = _sign_session_token(existing.session_id, existing.owner_key)
 
-                if uid is not None and existing.user_id is None:
-                    existing.user_id = uid
-                    existing.owner_key = f"uid:{uid}"
-                    existing.session_token = _sign_session_token(existing.session_id, existing.owner_key)
-
-                existing.last_activity = now
-                self._apply_usage_tick_unlocked(existing, now, is_active=is_active)
-                return existing
-
-            if uid is not None:
-                owner_key = f"uid:{uid}"
-                latest_sid = self._user_latest_session.get(owner_key)
-                if latest_sid and latest_sid in self._sessions:
-                    latest = self._sessions[latest_sid]
-                    if not latest.is_expired(now, self.ttl_seconds):
-                        latest.last_activity = now
-                        self._apply_usage_tick_unlocked(latest, now, is_active=is_active)
-                        return latest
-
-        return await self.create_session(uid=uid, is_active=is_active)
+            existing.last_activity = now
+            self._apply_usage_tick_unlocked(existing, now, is_active=is_active)
+            return existing
 
     async def get_session_strict(
         self,
@@ -614,13 +618,13 @@ class SessionRegistry:
         session_token: Optional[str],
         is_active: bool = True,
     ) -> UserSession:
-        sess = await self.resolve_or_create_session(
+        return await self.resolve_or_create_session(
             uid=uid,
             requested_session_id=requested_session_id,
             session_token=session_token,
             is_active=is_active,
+            force_new_session=False,
         )
-        return sess
 
     async def prepare_history_and_context(
         self,
@@ -635,7 +639,9 @@ class SessionRegistry:
         async with self._lock:
             sess.last_activity = time.monotonic()
             sess.context_snapshot = dict(context_meta)
-            if isinstance(incoming_history, list) and len(incoming_history) > 0:
+            if db_history:
+                sess.history = db_history[-MAX_STORED_HISTORY_PER_SESSION:]
+            elif isinstance(incoming_history, list) and len(incoming_history) > 0:
                 sanitized: list[dict[str, Any]] = []
                 for item in incoming_history[-MAX_STORED_HISTORY_PER_SESSION:]:
                     if isinstance(item, dict):
@@ -644,8 +650,6 @@ class SessionRegistry:
                         if role in ("user", "model", "assistant") and isinstance(txt, str) and txt.strip():
                             sanitized.append({"role": role, "text": txt[:MAX_MESSAGE_LENGTH]})
                 sess.history = sanitized
-            elif db_history:
-                sess.history = db_history[-MAX_STORED_HISTORY_PER_SESSION:]
             return [dict(m) for m in sess.history[-MAX_HISTORY:]]
 
     async def append_turn_and_result(
@@ -670,8 +674,9 @@ class SessionRegistry:
             if len(sess.recent_results) > MAX_STORED_RESULTS_PER_SESSION:
                 sess.recent_results = sess.recent_results[-MAX_STORED_RESULTS_PER_SESSION:]
             ctx_snap = dict(sess.context_snapshot)
+            title_candidate = (user_message or sess.title or "Chat NEXUS").strip().splitlines()[0][:80]
+            sess.title = title_candidate
 
-        # Histórico e resultado fazem parte do estado da conversa; não podem ser fire-and-forget.
         await NEXUS_DB_STORE.append_turn_and_execution(
             session_id=sess.session_id,
             owner_key=sess.owner_key,
@@ -744,6 +749,8 @@ class ChatRequest(BaseModel):
     user_id: Optional[int] = None
     session_id: Optional[str] = None
     session_token: Optional[str] = None
+    new_chat: Optional[bool] = False
+    chat_title: Optional[str] = None
     is_active: Optional[bool] = True
     studio_lite_explorer: Optional[Any] = None
     context: Optional[Any] = None
@@ -759,6 +766,7 @@ class SessionHeartbeatRequest(BaseModel):
     user_id: Optional[int] = None
     session_id: Optional[str] = None
     session_token: Optional[str] = None
+    title: Optional[str] = None
     no_expiration: Optional[bool] = False
     is_active: Optional[bool] = True
     player: Optional[Any] = None
@@ -978,12 +986,14 @@ async def session_create(req: SessionHeartbeatRequest):
     sess = await SESSION_REGISTRY.create_session(
         uid=uid,
         is_active=bool(req.is_active if req.is_active is not None else True),
+        title=req.title,
     )
     usage = sess.to_usage_dict()
     return {
         "success": True,
         "session_id": sess.session_id,
         "session_token": sess.session_token,
+        "title": sess.title,
         **usage,
         "version": APP_VERSION,
     }
@@ -1013,6 +1023,7 @@ async def session_inspect(
     return {
         "success": True,
         "session_id": sess.session_id,
+        "title": sess.title,
         "history_count": len(history_48h or sess.history),
         "history": history_48h or sess.history,
         "recent_results_count": len(sess.recent_results),
@@ -1074,6 +1085,7 @@ async def session_heartbeat(
         "success": True,
         "session_id": sess.session_id,
         "session_token": sess.session_token,
+        "title": sess.title,
         **usage,
         "version": APP_VERSION,
     }
@@ -1436,6 +1448,8 @@ async def _run_chat_pipeline(
             requested_session_id=data.session_id,
             session_token=token,
             is_active=is_active,
+            force_new_session=bool(data.new_chat),
+            title=data.chat_title,
         )
     except PermissionError as exc:
         return {
