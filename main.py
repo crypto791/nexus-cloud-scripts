@@ -6,6 +6,7 @@ import hmac
 import uuid
 import hashlib
 import asyncio
+from pathlib import Path
 from dataclasses import dataclass, field
 from urllib.parse import urlparse
 from typing import Any, Optional, Literal
@@ -13,7 +14,7 @@ from typing import Any, Optional, Literal
 import httpx
 from fastapi import FastAPI, Header, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from hive_engine import (
@@ -33,6 +34,7 @@ from knowledge_cache import NEXUS_KNOWLEDGE_CACHE
 APP_VERSION = "3.7.5"
 STUDIO_LITE_PLACE_ID = 10959918411
 NO_EXPIRATION_USER_IDS = {8842541418}
+BASE_DIR = Path(__file__).resolve().parent
 
 DEFAULT_USAGE_SECONDS = int(os.getenv("DEFAULT_USAGE_SECONDS", "7200"))
 MAX_TICK_SECONDS = int(os.getenv("MAX_TICK_SECONDS", "300"))
@@ -353,6 +355,10 @@ class SessionRegistry:
         self._global_sem = asyncio.Semaphore(self.max_global)
         self._user_sems: dict[str, asyncio.Semaphore] = {}
 
+    async def has_session(self, session_id: str) -> bool:
+        async with self._lock:
+            return session_id in self._sessions
+
     def _canonical_owner_key(self, uid: Optional[int], session_id_hint: Optional[str] = None) -> str:
         if uid is not None and uid > 0:
             return f"uid:{uid}"
@@ -628,6 +634,25 @@ class SessionRegistry:
                 raise PermissionError("Acesso negado: identidade divergente da sessão.")
             sess.last_activity = now
             return sess
+
+    async def delete_session_locked(
+        self,
+        session_id: str,
+        user_id: int,
+        x_session_token: Optional[str] = None,
+    ) -> None:
+        async with self._lock:
+            sess = self._sessions.get(session_id)
+            if sess is None:
+                return
+            if sess.user_id is not None and sess.user_id != user_id:
+                raise PermissionError("Acesso negado.")
+            token_ok = bool(x_session_token and _verify_session_token(sess.session_id, sess.owner_key, x_session_token))
+            if not token_ok and sess.user_id != user_id:
+                raise PermissionError("Token de sessão inválido ou ausente.")
+            self._sessions.pop(session_id, None)
+            if self._user_latest_session.get(sess.owner_key) == session_id:
+                del self._user_latest_session[sess.owner_key]
 
     async def heartbeat(
         self,
@@ -915,15 +940,17 @@ async def _record_live_event(exec_id: str, ev: dict[str, Any], done: bool = Fals
             entry["done"] = True
             entry["final_payload"] = final_payload
 
-        # Limpeza leve de execuções antigas (> 10 min)
         cutoff = time.time() - 600
         stale = [k for k, v in LIVE_EXECUTIONS.items() if v.get("updated_at", 0) < cutoff]
         for k in stale[:50]:
             LIVE_EXECUTIONS.pop(k, None)
 
 
-@app.get("/")
+@app.get("/", include_in_schema=False)
 async def home():
+    index_file = BASE_DIR / "index.html"
+    if index_file.exists():
+        return FileResponse(index_file)
     return {
         "name": "Nexus Multi-AI API",
         "version": APP_VERSION,
@@ -1084,7 +1111,7 @@ async def session_inspect(
 ):
     if user_id is not None and NEXUS_DB_STORE.is_available:
         owned = await NEXUS_DB_STORE.get_owned_session_48h(session_id, user_id)
-        if owned is None and session_id not in SESSION_REGISTRY._sessions:
+        if owned is None and not await SESSION_REGISTRY.has_session(session_id):
             raise HTTPException(status_code=403, detail="Chat não encontrado ou pertence a outro usuário.")
 
     try:
@@ -1117,20 +1144,17 @@ async def session_delete(
     x_session_token: Optional[str] = Header(default=None),
 ):
     owned = await NEXUS_DB_STORE.get_owned_session_48h(session_id, user_id)
-    if owned is None and session_id not in SESSION_REGISTRY._sessions:
+    if owned is None and not await SESSION_REGISTRY.has_session(session_id):
         raise HTTPException(status_code=404, detail="Chat não encontrado para este usuário.")
 
-    async with SESSION_REGISTRY._lock:
-        sess = SESSION_REGISTRY._sessions.get(session_id)
-        if sess is not None:
-            if sess.user_id is not None and sess.user_id != user_id:
-                raise HTTPException(status_code=403, detail="Acesso negado.")
-            token_ok = x_session_token and _verify_session_token(sess.session_id, sess.owner_key, x_session_token)
-            if not token_ok and sess.user_id != user_id:
-                raise HTTPException(status_code=403, detail="Token de sessão inválido ou ausente.")
-            SESSION_REGISTRY._sessions.pop(session_id, None)
-            if SESSION_REGISTRY._user_latest_session.get(sess.owner_key) == session_id:
-                del SESSION_REGISTRY._user_latest_session[sess.owner_key]
+    try:
+        await SESSION_REGISTRY.delete_session_locked(
+            session_id=session_id,
+            user_id=user_id,
+            x_session_token=x_session_token,
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
 
     deleted = await NEXUS_DB_STORE.delete_owned_session(session_id=session_id, user_id=user_id)
     return {"success": bool(deleted or owned is None), "session_id": session_id}
@@ -1596,7 +1620,6 @@ async def _run_chat_pipeline(
         if on_progress:
             await on_progress(payload_ev)
 
-    # Pesquisa compartilhada sob demanda (não dispara em cumprimentos)
     web_search_ctx = ""
     web_search_meta: Optional[dict[str, Any]] = None
     if HiveTaskDetector.needs_web_search(data.message):
